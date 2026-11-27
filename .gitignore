@@ -6,9 +6,18 @@ target/
 .env.*
 !.env.example
 vault-certs/
+backups/
 *.pem
 *.key
 *.crt
 
 # Varios
 *.log
+
+# Herramientas locales de análisis
+.scannerwork/
+.sonarlint/
+dist/
+
+# Editor local
+.vscode/

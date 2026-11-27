@@ -1,15 +1,16 @@
 # Wazuh Disconnected Reporter (Rust + MCP HTTP + HashiCorp Vault)
 
-Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (ASVS / Secrets Management)** que se conecta diariamente a las **8:00 AM** con un servidor [`mcp-server-wazuh`](https://github.com/gbrigandi/mcp-server-wazuh) **independiente que corre en el mismo servidor (puerto 8080)**, usando el SDK oficial de MCP (`rmcp`) por **HTTP (MCP Streamable HTTP)**. Obtiene las credenciales SMTP en memoria desde **HashiCorp Vault**, filtra los equipos con **>= 5 días desconectados** y envía el reporte por **SMTP**.
+Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (ASVS / Secrets Management)** que se conecta diariamente a las **8:00 AM** con un servidor [`mcp-server-wazuh`](https://github.com/gbrigandi/mcp-server-wazuh) **independiente que corre en el mismo servidor (puerto 8080)**, usando el SDK oficial de MCP (`rmcp`) por **HTTP (MCP Streamable HTTP)**. Obtiene las credenciales SMTP en memoria desde **HashiCorp Vault**, filtra los equipos con **>= 5 días desconectados** y envía el reporte por correo con **Google (Gmail / Google Workspace)** vía SMTP con STARTTLS.
 
 ## Controles de seguridad (NIST & OWASP)
 
-- **Zero-Secrets-on-Disk (OWASP Secrets Management / NIST IA-5, SC-28):** Ninguna contraseña se guarda en `.env`, `docker-compose.yml` ni en el código fuente. Todas residen en **HashiCorp Vault (KV v2)** y se consultan dinámicamente en cada ciclo (soportando rotación sin reinicio).
-- **Protección en memoria (CWE-316):** Las credenciales se envuelven en `secrecy::SecretString` (con `zeroize`) para evitar su exposición en logs y limpiar la memoria RAM al finalizar.
+- **Zero-Secrets-on-Disk (OWASP Secrets Management / NIST IA-5, SC-28):** El reporteador no guarda contraseñas en `.env`, `docker-compose.yml` ni en el código fuente. Su única credencial (la cuenta de Google para SMTP) reside en **HashiCorp Vault (KV v2)** y se consulta en cada ciclo, lo que permite rotarla sin reiniciar. Las credenciales de Wazuh son responsabilidad del MCP. *Excepción conocida:* el `VAULT_SECRET_ID` del AppRole queda en la configuración del contenedor (visible con `docker inspect` para `root`/`docker`) y solo permite leer esa credencial; se rota cada 90 días ([docs/OPERACION.md](docs/OPERACION.md), 6.3 y 9.6).
+- **Protección en memoria (CWE-316):** Las credenciales se envuelven en `secrecy::SecretString` (con `zeroize`) para evitar su exposición en logs y limpiar la memoria RAM al finalizar. Vault corre con `disable_mlock` (muchos hosts no permiten mlock); en compensación, ni Vault ni el reporteador pueden usar swap (`memswap_limit` = `mem_limit`), así sus secretos en memoria no llegan al disco ([docs/OPERACION.md](docs/OPERACION.md), 1.1).
 - **MCP desacoplado (NIST AC-6 / SC-7):** El servidor MCP es un servicio autónomo y guarda las credenciales de Wazuh en su propio `.env`. El reporteador no las conoce: solo envía al MCP la solicitud de qué ejecutar.
-- **TLS por defecto (OWASP A02 / NIST SC-8):** `VAULT_VERIFY_TLS=true` y `STARTTLS` en SMTP. El tráfico al MCP es HTTP local dentro del mismo host. Si `MCP_URL` apunta a un host remoto sin TLS, el agente lo registra como advertencia (`MCP_VERIFY_TLS` aplica si usas `https://`).
+- **TLS por defecto (OWASP A02 / NIST SC-8):** `VAULT_VERIFY_TLS=true` con CA interna (`VAULT_CACERT`) y `STARTTLS` hacia `smtp.gmail.com`. El tráfico al MCP es HTTP local dentro del mismo host. Si `MCP_URL` apunta a un host remoto sin TLS, el agente lo registra como advertencia (`MCP_VERIFY_TLS` aplica si usas `https://`).
+- **Fallo seguro (fail-closed):** si la respuesta del MCP no tiene el formato esperado, el ciclo falla en lugar de reportar "no hay equipos". Las variables de verificación TLS solo aceptan `true`/`false`; un valor ambiguo detiene el arranque en vez de desactivar la verificación.
 - **Sanitización de salida (OWASP A03 / XSS):** Los nombres, IPs y sistemas operativos de agentes se escapan antes de renderizar la tabla HTML del correo.
-- **Contenedor Hardened (NIST AC-6):** Runtime con Docker Hardened Image (`dhi.io/rust:1-debian13`, usuario no-root `UID 65532`), `read_only: true`, `cap_drop: [ALL]` y `no-new-privileges:true`.
+- **Contenedor Hardened (NIST AC-6):** Runtime con Docker Hardened Image (`dhi.io/rust:1-debian13`, usuario no-root `UID 65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true` y límites de memoria. Vault corre sin capacidades adicionales.
 
 ## Arquitectura
 
@@ -41,33 +42,38 @@ El contenedor del MCP publica `0.0.0.0:8080->8080/tcp`. El reporteador lo alcanz
 
 Si ejecutas el reporteador fuera de Docker, usa `MCP_URL=http://127.0.0.1:8080/mcp` (el valor por defecto del binario).
 
-## Despliegue en Docker (Debian + Vault)
+## Puesta en marcha
 
-1. **Autentica DHI** en el servidor Debian:
-   ```bash
-   docker login dhi.io
-   ```
+**Despliegue manual al servidor:** empaqueta con `scripts\empaquetar.ps1` y despliega con `scripts/desplegar.sh`
+siguiendo **[docs/DESPLIEGUE.md](docs/DESPLIEGUE.md)**.
 
-2. **Prepara certificados TLS para Vault** en `./vault-certs/` (`vault.crt` y `vault.key`) y verifica que el MCP esté escuchando en el puerto 8080 y que el contenedor lo alcance (ver *Conectividad con el MCP*).
+La guía completa paso a paso está en **[docs/OPERACION.md](docs/OPERACION.md)**. Cubre la configuración de Google,
+Vault, el arranque, las pruebas, la operación diaria y la solución de problemas. Resumen:
 
-3. **Levanta Vault e inicialízalo**:
-   ```bash
-   docker compose up -d vault
-   docker exec -it wazuh-vault vault operator init
-   # Desbloquea (unseal) con tus llaves y autentícate en sesión interactiva
-   ```
+1. **Google:** activa la verificación en dos pasos en la cuenta remitente y crea una **contraseña de aplicación**.
+2. **Certificados:** `bash scripts/desplegar.sh certificados` crea la CA interna y el certificado de Vault en `vault-certs/`.
+3. **Vault:** `docker compose up -d vault`, inicialízalo y desbloquéalo. Guarda `smtp_username` y `smtp_password` en
+   `secret/wazuh-reporter`, y crea el AppRole de solo lectura.
+4. **`.env`:** copia `.env.example` y ajusta `SMTP_FROM`, `SMTP_TO` y `SMTP_TEST_TO` (`SMTP_HOST=smtp.gmail.com`, puerto 587).
+5. **Probar:** `bash scripts/desplegar.sh verificar`, `construir`, `dry-run` y `test-email`.
+6. **Liberar:** `bash scripts/desplegar.sh liberar`. Después, `run-once` y `test-email` funcionan sin tokens en la sesión.
 
-4. **Carga los secretos en Vault (KV v2)** de forma interactiva (sin dejar contraseñas en archivos ni en el historial):
-   ```bash
-   docker exec -it wazuh-vault vault secrets enable -path=secret kv-v2
-   docker exec -it wazuh-vault vault kv put secret/wazuh-reporter \
-     smtp_username="alertas@ejemplo.com" \
-     smtp_password="$(read -s -p 'SMTP Password: ' s && echo "$s")"
-   ```
+### Avisos y calidad
 
-5. **Habilita AppRole** en Vault con una política de solo lectura sobre `secret/data/wazuh-reporter` y exporta `VAULT_ROLE_ID` y `VAULT_SECRET_ID` en la sesión del servidor / servicio systemd al levantar el agente:
-   ```bash
-   export VAULT_ROLE_ID="..."
-   export VAULT_SECRET_ID="..."
-   docker compose up -d --build wazuh-reporter
-   ```
+- **Si falla la consulta al MCP**, se envía a `SMTP_TO` un correo "FALLÓ" con la causa. Si fallan Vault o Google no
+  hay forma de avisar por correo: solo queda en el log (ver [docs/OPERACION.md](docs/OPERACION.md), 9.1).
+- **Si llegan 500 agentes** (el máximo que se pide al MCP), el correo advierte que el reporte puede estar incompleto.
+- Las fechas del correo se muestran en la zona horaria de `CRON_TIMEZONE`.
+- `docker stop` espera a que termine el ciclo en curso (`stop_grace_period: 2m`).
+- **CI (GitHub Actions):** en cada push se ejecutan `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` y
+  `cargo audit`. `cargo audit` también corre cada lunes para detectar vulnerabilidades nuevas.
+
+### Modos de ejecución
+
+| Argumento | Qué hace |
+|-----------|----------|
+| *(ninguno)* | Servicio programado por cron (`CRON_SCHEDULE`, 8:00 AM por defecto) |
+| `--dry-run` | Consulta el MCP real e imprime el reporte; no envía correo ni usa Vault |
+| `--test-email` | Envía un correo `[PRUEBA]` con datos ficticios a `SMTP_TEST_TO` (o a `SMTP_TO` si está vacío); no consulta el MCP |
+| `--run-once` | Ejecuta una vez el reporte real (MCP + correo a `SMTP_TO`) y termina |
+| `--help` | Muestra la ayuda |

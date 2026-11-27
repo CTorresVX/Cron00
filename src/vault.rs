@@ -43,9 +43,20 @@ struct VaultSecretPayload {
 
 /// Obtiene las credenciales desde HashiCorp Vault KV v2 usando AppRole o Token efímero.
 pub async fn fetch_secrets_from_vault(vault: &VaultConfig) -> Result<AppSecrets> {
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(!vault.verify_tls)
+        .danger_accept_invalid_certs(!vault.verify_tls);
+
+    // CA interna que firmó el certificado de Vault (las CA públicas ya vienen incluidas).
+    if let Some(path) = &vault.ca_cert_path {
+        let pem =
+            std::fs::read(path).with_context(|| format!("No se pudo leer VAULT_CACERT: {path}"))?;
+        let ca = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("VAULT_CACERT no es un certificado PEM válido: {path}"))?;
+        builder = builder.add_root_certificate(ca);
+    }
+
+    let client = builder
         .build()
         .context("Error al inicializar cliente HTTP para Vault")?;
 

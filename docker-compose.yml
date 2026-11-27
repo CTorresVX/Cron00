@@ -1,12 +1,28 @@
+# Rotación de logs de Docker: máximo 5 archivos de 10 MB por servicio.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   vault:
-    image: hashicorp/vault:latest
+    # Versión fija: actualizar a mano tras revisar las notas de la versión (docs/OPERACION.md, 9.8)
+    image: hashicorp/vault:2.2.2
     container_name: wazuh-vault
     restart: unless-stopped
-    cap_add:
-      - IPC_LOCK
+    logging: *default-logging
+    # Sin swap para este contenedor (memswap_limit = mem_limit): compensa disable_mlock y evita que las llaves
+    # y secretos de Vault en memoria terminen en el disco aunque el servidor tenga swap (docs/OPERACION.md, 1.1).
+    mem_limit: 512m
+    memswap_limit: 512m
     environment:
-      - VAULT_LOCAL_CONFIG={"storage":{"file":{"path":"/vault/file"}},"listener":[{"tcp":{"address":"0.0.0.0:8200","tls_disable":false,"tls_cert_file":"/vault/certs/vault.crt","tls_key_file":"/vault/certs/vault.key"}}],"ui":false,"disable_mlock":false}
+      # disable_mlock=true: muchos hosts (p. ej. EC2) no permiten mlock y Vault no arranca
+      # ("Failed to lock memory"). La protección equivalente la da memswap_limit (arriba).
+      - VAULT_LOCAL_CONFIG={"storage":{"file":{"path":"/vault/file"}},"listener":[{"tcp":{"address":"0.0.0.0:8200","tls_disable":false,"tls_cert_file":"/vault/certs/vault.crt","tls_key_file":"/vault/certs/vault.key"}}],"api_addr":"https://vault:8200","ui":false,"disable_mlock":true}
+      # Para usar el CLI dentro del contenedor (docker exec) validando el certificado
+      - VAULT_ADDR=https://127.0.0.1:8200
+      - VAULT_CACERT=/vault/certs/ca.crt
     command: server
     volumes:
       - vault_data:/vault/file
@@ -20,6 +36,12 @@ services:
     restart: unless-stopped
     depends_on:
       - vault
+    logging: *default-logging
+    # Sin swap: la contraseña de Google solo vive en memoria durante cada ciclo (docs/OPERACION.md, 1.1)
+    mem_limit: 256m
+    memswap_limit: 256m
+    # docker stop envía SIGTERM y espera a que termine el ciclo en curso (MCP 60 s + SMTP) antes de forzar
+    stop_grace_period: 2m
     # Hardening NIST AC-6 / OWASP Docker Security (menor privilegio y sistema de archivos solo lectura)
     read_only: true
     tmpfs:
@@ -37,6 +59,8 @@ services:
       - VAULT_ADDR=https://vault:8200
       - VAULT_SECRET_PATH=secret/data/wazuh-reporter
       - VAULT_VERIFY_TLS=${VAULT_VERIFY_TLS:-true}
+      # CA interna que firmó el certificado de Vault (ver docs/OPERACION.md, paso 4)
+      - VAULT_CACERT=/certs/vault-ca.crt
       # Pasa VAULT_ROLE_ID y VAULT_SECRET_ID desde variables de sesión/entorno del orquestador (no en archivos)
       - VAULT_ROLE_ID
       - VAULT_SECRET_ID
@@ -44,10 +68,15 @@ services:
       - CRON_TIMEZONE=${CRON_TIMEZONE:-America/Mexico_City}
       - DISCONNECTED_DAYS_THRESHOLD=${DISCONNECTED_DAYS_THRESHOLD:-5}
       - RUN_ON_STARTUP=${RUN_ON_STARTUP:-false}
-      - SMTP_HOST=${SMTP_HOST}
+      # Google (Gmail / Google Workspace) con contraseña de aplicación y STARTTLS
+      - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-587}
       - SMTP_FROM=${SMTP_FROM}
       - SMTP_TO=${SMTP_TO}
+      # Destinatarios del modo --test-email (si se omite, usa SMTP_TO)
+      - SMTP_TEST_TO=${SMTP_TEST_TO:-}
+    volumes:
+      - ./vault-certs/ca.crt:/certs/vault-ca.crt:ro
     # Permite alcanzar el MCP que corre en el host (Linux requiere host-gateway explícito)
     extra_hosts:
       - "host.docker.internal:host-gateway"

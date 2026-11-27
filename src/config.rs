@@ -28,6 +28,8 @@ pub struct VaultConfig {
     pub addr: String,
     pub secret_path: String,
     pub verify_tls: bool,
+    /// Ruta a un certificado de CA (PEM) adicional para validar el TLS de Vault (VAULT_CACERT).
+    pub ca_cert_path: Option<String>,
     pub role_id: Option<SecretString>,
     pub secret_id: Option<SecretString>,
     pub token: Option<SecretString>,
@@ -39,6 +41,44 @@ pub struct SmtpConfig {
     pub port: u16,
     pub from: String,
     pub to: Vec<String>,
+    /// Destinatarios del modo `--test-email` (SMTP_TEST_TO). Si está vacío se usa `to`.
+    pub test_to: Vec<String>,
+}
+
+impl SmtpConfig {
+    pub fn test_recipients(&self) -> &[String] {
+        if self.test_to.is_empty() {
+            &self.to
+        } else {
+            &self.test_to
+        }
+    }
+}
+
+/// Lee una variable booleana del entorno (ver [`parse_bool`]).
+fn env_bool(name: &str, default: bool) -> Result<bool> {
+    parse_bool(name, env::var(name).ok().as_deref(), default)
+}
+
+/// Solo acepta `true` o `false` (sin distinguir mayúsculas ni espacios). Ausente o vacío usa el
+/// valor por defecto. Cualquier otro valor es un error: un error de escritura como `ture` o `1`
+/// no debe desactivar en silencio un control como la verificación TLS.
+fn parse_bool(name: &str, raw: Option<&str>, default: bool) -> Result<bool> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => {
+            anyhow::bail!("{name} debe ser 'true' o 'false' (valor recibido: '{other}')")
+        }
+    }
+}
+
+fn parse_recipients(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 impl Config {
@@ -57,9 +97,7 @@ impl Config {
         // OWASP / NIST SC-8: Verificación TLS habilitada por defecto
         let mcp = McpConfig {
             url: mcp_url,
-            verify_tls: env::var("MCP_VERIFY_TLS")
-                .unwrap_or_else(|_| "true".to_string())
-                .eq_ignore_ascii_case("true"),
+            verify_tls: env_bool("MCP_VERIFY_TLS", true)?,
             timeout_secs: env::var("MCP_TIMEOUT_SECS")
                 .unwrap_or_else(|_| "60".to_string())
                 .parse()
@@ -68,12 +106,14 @@ impl Config {
         anyhow::ensure!(mcp.timeout_secs > 0, "MCP_TIMEOUT_SECS debe ser mayor a 0");
 
         let vault = VaultConfig {
-            addr: env::var("VAULT_ADDR").unwrap_or_else(|_| "http://vault:8200".to_string()),
+            // OWASP / NIST SC-8: HTTPS por defecto, igual que docker-compose.yml
+            addr: env::var("VAULT_ADDR").unwrap_or_else(|_| "https://vault:8200".to_string()),
             secret_path: env::var("VAULT_SECRET_PATH")
                 .unwrap_or_else(|_| "secret/data/wazuh-reporter".to_string()),
-            verify_tls: env::var("VAULT_VERIFY_TLS")
-                .unwrap_or_else(|_| "true".to_string())
-                .eq_ignore_ascii_case("true"),
+            verify_tls: env_bool("VAULT_VERIFY_TLS", true)?,
+            ca_cert_path: env::var("VAULT_CACERT")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             role_id: env::var("VAULT_ROLE_ID")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -88,8 +128,7 @@ impl Config {
                 .map(SecretString::from),
         };
 
-        let cron_schedule =
-            env::var("CRON_SCHEDULE").unwrap_or_else(|_| "0 0 8 * * *".to_string());
+        let cron_schedule = env::var("CRON_SCHEDULE").unwrap_or_else(|_| "0 0 8 * * *".to_string());
         let tz_str =
             env::var("CRON_TIMEZONE").unwrap_or_else(|_| "America/Mexico_City".to_string());
         let cron_timezone: Tz = tz_str
@@ -105,9 +144,7 @@ impl Config {
             "DISCONNECTED_DAYS_THRESHOLD debe ser mayor a 0"
         );
 
-        let run_on_startup = env::var("RUN_ON_STARTUP")
-            .unwrap_or_else(|_| "false".to_string())
-            .eq_ignore_ascii_case("true");
+        let run_on_startup = env_bool("RUN_ON_STARTUP", false)?;
 
         let smtp = SmtpConfig {
             host: env::var("SMTP_HOST").context("Falta SMTP_HOST")?,
@@ -116,15 +153,14 @@ impl Config {
                 .parse()
                 .context("SMTP_PORT inválido")?,
             from: env::var("SMTP_FROM").context("Falta SMTP_FROM")?,
-            to: env::var("SMTP_TO")
-                .context("Falta SMTP_TO")?
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            to: parse_recipients(&env::var("SMTP_TO").context("Falta SMTP_TO")?),
+            test_to: parse_recipients(&env::var("SMTP_TEST_TO").unwrap_or_default()),
         };
 
-        anyhow::ensure!(!smtp.to.is_empty(), "SMTP_TO debe tener al menos un destinatario");
+        anyhow::ensure!(
+            !smtp.to.is_empty(),
+            "SMTP_TO debe tener al menos un destinatario"
+        );
 
         Ok(Self {
             mcp,
@@ -135,5 +171,33 @@ impl Config {
             run_on_startup,
             smtp,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool;
+
+    #[test]
+    fn bool_accepts_only_true_or_false() {
+        assert!(parse_bool("X", Some("true"), false).unwrap());
+        assert!(parse_bool("X", Some(" TRUE "), false).unwrap());
+        assert!(!parse_bool("X", Some("False"), true).unwrap());
+    }
+
+    #[test]
+    fn bool_missing_or_empty_uses_default() {
+        assert!(parse_bool("X", None, true).unwrap());
+        assert!(!parse_bool("X", Some(""), false).unwrap());
+    }
+
+    #[test]
+    fn bool_rejects_ambiguous_values() {
+        for raw in ["1", "0", "yes", "no", "ture"] {
+            assert!(
+                parse_bool("X", Some(raw), true).is_err(),
+                "{raw} debería rechazarse"
+            );
+        }
     }
 }

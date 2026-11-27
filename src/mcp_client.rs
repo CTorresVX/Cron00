@@ -1,18 +1,22 @@
 use crate::config::McpConfig;
 use crate::filter::WazuhAgent;
+use crate::mcp_response;
 use anyhow::{Context, Result};
 use rmcp::{
     ServiceExt,
-    model::CallToolRequestParam,
+    model::{CallToolRequestParam, CallToolResult},
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const AGENTS_TOOL: &str = "get_wazuh_agents";
+/// Máximo de agentes que se piden al MCP (no admite paginación). Si llegan exactamente estos,
+/// el reporte puede estar incompleto.
+pub const AGENTS_LIMIT: u32 = 500;
 
 /// Conecta por HTTP (MCP Streamable HTTP) con el servidor `mcp-server-wazuh` independiente que
 /// corre en el mismo host. Toda la autenticación con Wazuh vive del lado del MCP (su propio .env);
@@ -21,7 +25,12 @@ pub async fn fetch_wazuh_agents(mcp: &McpConfig) -> Result<Vec<WazuhAgent>> {
     let timeout = Duration::from_secs(mcp.timeout_secs);
     tokio::time::timeout(timeout, fetch_inner(mcp))
         .await
-        .with_context(|| format!("Tiempo de espera agotado ({}s) consultando el servidor MCP", mcp.timeout_secs))?
+        .with_context(|| {
+            format!(
+                "Tiempo de espera agotado ({}s) consultando el servidor MCP",
+                mcp.timeout_secs
+            )
+        })?
 }
 
 async fn fetch_inner(mcp: &McpConfig) -> Result<Vec<WazuhAgent>> {
@@ -68,7 +77,7 @@ async fn call_agents_tool(
 
     let arguments = json!({
         "status": "disconnected",
-        "limit": 500
+        "limit": AGENTS_LIMIT
     })
     .as_object()
     .cloned();
@@ -81,61 +90,61 @@ async fn call_agents_tool(
         .await
         .context("Error al ejecutar la herramienta MCP en Wazuh")?;
 
+    let texts = tool_texts(&call_result);
     anyhow::ensure!(
         call_result.is_error != Some(true),
-        "El servidor MCP reportó un error al ejecutar {AGENTS_TOOL}"
+        "El servidor MCP reportó un error al ejecutar {AGENTS_TOOL}: {}",
+        texts.join(" | ")
     );
 
-    parse_agents_from_tool_result(&call_result)
+    debug!(bloques = texts.len(), "Respuesta recibida del MCP de Wazuh");
+    mcp_response::parse_agents(&texts)
 }
 
 /// Destinos considerados locales: el propio host o el host visto desde Docker.
 fn is_local_url(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host_port = rest.split('/').next().unwrap_or_default();
-    let host = if let Some(stripped) = host_port.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or_default()
-    };
-    matches!(
-        host,
-        "localhost" | "127.0.0.1" | "::1" | "host.docker.internal"
-    )
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "host.docker.internal")
+        )
+    })
 }
 
-fn parse_agents_from_tool_result(result: &rmcp::model::CallToolResult) -> Result<Vec<WazuhAgent>> {
-    let mut combined_text = String::new();
-    for content in &result.content {
-        if let Some(text) = content.as_text() {
-            combined_text.push_str(&text.text);
+/// Textos de la respuesta de la herramienta (un bloque por agente en mcp-server-wazuh).
+fn tool_texts(result: &CallToolResult) -> Vec<&str> {
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text())
+        .map(|text| text.text.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_url;
+
+    #[test]
+    fn recognizes_local_hosts() {
+        for url in [
+            "http://127.0.0.1:8080/mcp",
+            "http://localhost:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "http://host.docker.internal:8080/mcp",
+        ] {
+            assert!(is_local_url(url), "{url} debería ser local");
         }
     }
 
-    debug!(bytes = combined_text.len(), "Respuesta recibida del MCP de Wazuh");
-
-    let parsed: Value = serde_json::from_str(&combined_text)
-        .context("La respuesta de mcp-server-wazuh no es JSON válido")?;
-
-    let items = if let Some(arr) = parsed.as_array() {
-        arr.clone()
-    } else if let Some(arr) = parsed
-        .pointer("/data/affected_items")
-        .and_then(|v| v.as_array())
-    {
-        arr.clone()
-    } else if let Some(arr) = parsed.get("affected_items").and_then(|v| v.as_array()) {
-        arr.clone()
-    } else if let Some(arr) = parsed.get("agents").and_then(|v| v.as_array()) {
-        arr.clone()
-    } else {
-        Vec::new()
-    };
-
-    let agents: Vec<WazuhAgent> = items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value::<WazuhAgent>(item).ok())
-        .collect();
-
-    Ok(agents)
+    #[test]
+    fn remote_or_invalid_hosts_are_not_local() {
+        for url in [
+            "http://10.0.0.5:8080/mcp",
+            "http://mcp.ejemplo.com/mcp",
+            "no es url",
+        ] {
+            assert!(!is_local_url(url), "{url} no debería ser local");
+        }
+    }
 }

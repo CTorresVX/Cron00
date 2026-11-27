@@ -2,3 +2,8 @@ target/
 .git/
 .env
 *.log
+vault-certs/
+docs/
+backups/
+dist/
+scripts/

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WazuhAgent {
@@ -42,10 +43,14 @@ pub fn filter_disconnected_agents(
         if !agent.status.eq_ignore_ascii_case("disconnected") {
             continue;
         }
+        // Un agente desconectado sin fecha legible no puede evaluarse: se avisa en el log en lugar
+        // de omitirlo en silencio (puede indicar un cambio de formato en el MCP).
         let Some(ref raw_ts) = agent.last_keep_alive else {
+            warn!(agent_id = %agent.id, "Agente desconectado sin 'Last Keep Alive'; se omite del reporte");
             continue;
         };
         let Some(last_seen) = parse_wazuh_timestamp(raw_ts) else {
+            warn!(agent_id = %agent.id, valor = %raw_ts, "Formato de 'Last Keep Alive' no reconocido; se omite del reporte");
             continue;
         };
 
@@ -59,7 +64,8 @@ pub fn filter_disconnected_agents(
         }
     }
 
-    result.sort_by(|a, b| b.days_disconnected.cmp(&a.days_disconnected));
+    // De más a menos días desconectado
+    result.sort_by_key(|item| std::cmp::Reverse(item.days_disconnected));
     result
 }
 
