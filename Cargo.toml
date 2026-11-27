@@ -1,0 +1,22 @@
+[package]
+name = "wazuh-disconnected-reporter"
+version = "0.1.0"
+edition = "2024"
+description = "Agente en Rust que consulta diariamente a las 8:00 AM un servidor MCP de Wazuh independiente vía HTTP (Streamable HTTP), obtiene sus credenciales desde HashiCorp Vault y envía por SMTP los equipos con >= 5 días desconectados."
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+dotenvy = "0.15"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "0.10", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+secrecy = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio-cron-scheduler = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1.8"

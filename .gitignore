@@ -1,0 +1,14 @@
+# Compilación
+target/
+
+# Configuración local y secretos (nunca versionar)
+.env
+.env.*
+!.env.example
+vault-certs/
+*.pem
+*.key
+*.crt
+
+# Varios
+*.log

@@ -1,0 +1,62 @@
+services:
+  vault:
+    image: hashicorp/vault:latest
+    container_name: wazuh-vault
+    restart: unless-stopped
+    cap_add:
+      - IPC_LOCK
+    environment:
+      - VAULT_LOCAL_CONFIG={"storage":{"file":{"path":"/vault/file"}},"listener":[{"tcp":{"address":"0.0.0.0:8200","tls_disable":false,"tls_cert_file":"/vault/certs/vault.crt","tls_key_file":"/vault/certs/vault.key"}}],"ui":false,"disable_mlock":false}
+    command: server
+    volumes:
+      - vault_data:/vault/file
+      - ./vault-certs:/vault/certs:ro
+    networks:
+      - wazuh_internal
+
+  wazuh-reporter:
+    build: .
+    container_name: wazuh-disconnected-reporter
+    restart: unless-stopped
+    depends_on:
+      - vault
+    # Hardening NIST AC-6 / OWASP Docker Security (menor privilegio y sistema de archivos solo lectura)
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Servidor MCP de Wazuh independiente en este mismo host (puerto 8080). Toda la autenticación
+      # con Wazuh vive en el .env del MCP; este servicio solo envía la solicitud.
+      - MCP_URL=${MCP_URL:-http://host.docker.internal:8080/mcp}
+      - MCP_VERIFY_TLS=${MCP_VERIFY_TLS:-true}
+      - MCP_TIMEOUT_SECS=${MCP_TIMEOUT_SECS:-60}
+      - VAULT_ADDR=https://vault:8200
+      - VAULT_SECRET_PATH=secret/data/wazuh-reporter
+      - VAULT_VERIFY_TLS=${VAULT_VERIFY_TLS:-true}
+      # Pasa VAULT_ROLE_ID y VAULT_SECRET_ID desde variables de sesión/entorno del orquestador (no en archivos)
+      - VAULT_ROLE_ID
+      - VAULT_SECRET_ID
+      - CRON_SCHEDULE=${CRON_SCHEDULE:-0 0 8 * * *}
+      - CRON_TIMEZONE=${CRON_TIMEZONE:-America/Mexico_City}
+      - DISCONNECTED_DAYS_THRESHOLD=${DISCONNECTED_DAYS_THRESHOLD:-5}
+      - RUN_ON_STARTUP=${RUN_ON_STARTUP:-false}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_FROM=${SMTP_FROM}
+      - SMTP_TO=${SMTP_TO}
+    # Permite alcanzar el MCP que corre en el host (Linux requiere host-gateway explícito)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - wazuh_internal
+
+volumes:
+  vault_data:
+
+networks:
+  wazuh_internal:
+    driver: bridge
