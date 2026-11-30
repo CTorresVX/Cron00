@@ -3,10 +3,11 @@ mod filter;
 mod mailer;
 mod mcp_client;
 mod mcp_response;
+mod pdf_reports;
 mod sample;
 mod vault;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use config::Config;
 use filter::DisconnectedAgentReportItem;
@@ -27,16 +28,51 @@ enum Mode {
     DryRun,
     /// Ejecuta una vez el ciclo real completo (Vault + MCP + correo a SMTP_TO) y termina.
     RunOnce,
+    /// Busca y genera los PDFs programados vía MCP y muestra el resumen, sin enviar correo.
+    /// Por defecto, los de hoy; con fecha (`--pdf-dry-run AAAA-MM-DD`), los de ese día.
+    PdfDryRun(Option<chrono::NaiveDate>),
+    /// Envía una vez los PDFs programados del día a SMTP_TO y termina.
+    PdfRunOnce,
+}
+
+/// Trabajo programado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Task {
+    /// Reporte de equipos desconectados (CRON_SCHEDULE).
+    DisconnectedAgents,
+    /// PDFs de los reportes programados del Dashboard (PDF_REPORTS_SCHEDULE).
+    PdfReports,
+}
+
+impl Task {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DisconnectedAgents => "equipos-desconectados",
+            Self::PdfReports => "reportes-pdf",
+        }
+    }
+}
+
+async fn run_task(task: Task, config: &Config) -> Result<()> {
+    match task {
+        Task::DisconnectedAgents => run_report_cycle(config).await,
+        Task::PdfReports => pdf_reports::run_pdf_cycle(config).await,
+    }
 }
 
 const USAGE: &str =
-    "Uso: wazuh-disconnected-reporter [--run-once | --test-email | --dry-run | --help]
-  (sin argumentos)  Servicio programado por cron (CRON_SCHEDULE).
+    "Uso: wazuh-disconnected-reporter [--run-once | --test-email | --dry-run | --pdf-dry-run [AAAA-MM-DD] | --pdf-run-once | --help]
+  (sin argumentos)  Servicio programado: equipos desconectados (CRON_SCHEDULE) y
+                    reportes PDF del Dashboard (PDF_REPORTS_SCHEDULE).
   --run-once        Ejecuta una vez el reporte real (MCP + correo a SMTP_TO) y termina.
   --test-email      Envía una vez un correo [PRUEBA] con datos ficticios a SMTP_TEST_TO
                     (o SMTP_TO si no está definido) y termina. No consulta el MCP.
   --dry-run         Consulta una vez el MCP real, filtra y muestra el reporte en el log
-                    sin enviar correo ni consultar Vault, y termina.";
+                    sin enviar correo ni consultar Vault, y termina.
+  --pdf-dry-run [AAAA-MM-DD]
+                    Busca y genera vía MCP los PDFs programados de hoy (o de la fecha
+                    indicada) y muestra el resumen, sin enviar correo ni consultar Vault.
+  --pdf-run-once    Envía una vez los PDFs programados de hoy a SMTP_TO y termina.";
 
 fn parse_mode() -> Result<Option<Mode>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +81,14 @@ fn parse_mode() -> Result<Option<Mode>> {
         [a] if a == "--test-email" => Ok(Some(Mode::TestEmail)),
         [a] if a == "--dry-run" => Ok(Some(Mode::DryRun)),
         [a] if a == "--run-once" => Ok(Some(Mode::RunOnce)),
+        [a] if a == "--pdf-dry-run" => Ok(Some(Mode::PdfDryRun(None))),
+        [a, fecha] if a == "--pdf-dry-run" => {
+            let date = chrono::NaiveDate::parse_from_str(fecha, "%Y-%m-%d").with_context(|| {
+                format!("Fecha no válida '{fecha}' (formato AAAA-MM-DD)\n{USAGE}")
+            })?;
+            Ok(Some(Mode::PdfDryRun(Some(date))))
+        }
+        [a] if a == "--pdf-run-once" => Ok(Some(Mode::PdfRunOnce)),
         [a] if a == "--help" || a == "-h" => {
             println!("{USAGE}");
             Ok(None)
@@ -76,6 +120,11 @@ async fn main() -> Result<()> {
             info!("Ejecución manual (--run-once): reporte real a SMTP_TO");
             return run_report_cycle(&config).await;
         }
+        Mode::PdfDryRun(date) => return pdf_reports::run_pdf_dry_run(&config, date).await,
+        Mode::PdfRunOnce => {
+            info!("Ejecución manual (--pdf-run-once): PDFs programados de hoy a SMTP_TO");
+            return pdf_reports::run_pdf_cycle(&config).await;
+        }
         Mode::Service => {}
     }
 
@@ -85,6 +134,9 @@ async fn main() -> Result<()> {
         threshold_days = config.disconnected_days_threshold,
         mcp_url = %config.mcp.url,
         vault_addr = %config.vault.addr,
+        pdf_reports = config.pdf_reports.enabled,
+        pdf_schedule = %config.pdf_reports.schedule,
+        pdf_dashboards = ?config.pdf_reports.dashboards,
         "Iniciando agente reporteador de Wazuh (modo zero-secrets-on-disk)"
     );
 
@@ -100,24 +152,26 @@ async fn main() -> Result<()> {
     }
 
     let scheduler = JobScheduler::new().await?;
-    let job_config = config.clone();
-    let job_lock = Arc::clone(&cycle_lock);
-    let job = Job::new_async_tz(
-        config.cron_schedule.as_str(),
-        config.cron_timezone,
-        move |_uuid, _lock| {
-            let cfg = job_config.clone();
-            let lock = Arc::clone(&job_lock);
-            Box::pin(async move {
-                let _guard = lock.lock().await;
-                if let Err(err) = run_report_cycle(&cfg).await {
-                    error!(error = ?err, "Error en el ciclo programado del reporte");
-                }
-            })
-        },
-    )?;
-
-    scheduler.add(job).await?;
+    scheduler
+        .add(scheduled_job(
+            &config.cron_schedule,
+            &config,
+            &cycle_lock,
+            Task::DisconnectedAgents,
+        )?)
+        .await?;
+    if config.pdf_reports.enabled {
+        scheduler
+            .add(scheduled_job(
+                &config.pdf_reports.schedule,
+                &config,
+                &cycle_lock,
+                Task::PdfReports,
+            )?)
+            .await?;
+    } else {
+        info!("PDF_REPORTS_ENABLED=false: el envío de reportes PDF está desactivado");
+    }
     scheduler.start().await?;
     info!("Scheduler activo. Esperando señal de apagado (SIGTERM / Ctrl+C)...");
 
@@ -126,6 +180,29 @@ async fn main() -> Result<()> {
     let _guard = cycle_lock.lock().await;
     info!("Agente reporteador detenido");
     Ok(())
+}
+
+/// Trabajo cron en la zona de CRON_TIMEZONE. Todos comparten `lock`: nunca corren dos a la vez.
+fn scheduled_job(
+    schedule: &str,
+    config: &Config,
+    lock: &Arc<Mutex<()>>,
+    task: Task,
+) -> Result<Job> {
+    let job_config = config.clone();
+    let job_lock = Arc::clone(lock);
+    let job = Job::new_async_tz(schedule, config.cron_timezone, move |_uuid, _lock| {
+        let cfg = job_config.clone();
+        let lock = Arc::clone(&job_lock);
+        Box::pin(async move {
+            let _guard = lock.lock().await;
+            if let Err(err) = run_task(task, &cfg).await {
+                error!(error = ?err, tarea = task.label(), "Error en el ciclo programado del reporte");
+            }
+        })
+    })
+    .with_context(|| format!("Horario cron inválido para {}: '{schedule}'", task.label()))?;
+    Ok(job)
 }
 
 /// Espera Ctrl+C o SIGTERM (`docker stop`). El binario es el PID 1 del contenedor: sin este
@@ -209,6 +286,7 @@ async fn run_report_cycle(config: &Config) -> Result<()> {
                 &config.smtp.to,
                 &secrets,
                 config.cron_timezone,
+                mailer::FailedJob::DisconnectedAgents,
                 &err,
             )
             .await

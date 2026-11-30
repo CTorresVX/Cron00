@@ -7,7 +7,7 @@ Todos los comandos se ejecutan en el servidor, dentro de la carpeta de instalaci
 `/opt/cron00`), salvo que se indique otra cosa. Cómo llevar el código al servidor está en [DESPLIEGUE.md](DESPLIEGUE.md).
 
 Las tareas habituales se hacen con `bash scripts/desplegar.sh <comando>` (`verificar`, `certificados`, `construir`,
-`dry-run`, `test-email`, `run-once`, `liberar`, `estado`). Esta guía muestra ese comando y, cuando ayuda, su
+`dry-run`, `pdf-dry-run`, `test-email`, `run-once`, `pdf-run-once`, `liberar`, `estado`). Esta guía muestra ese comando y, cuando ayuda, su
 equivalente con `docker`.
 
 **Contenido**
@@ -20,7 +20,7 @@ equivalente con `docker`.
 6. [Guardar la contraseña de Google en Vault y crear el AppRole](#6-guardar-la-contraseña-de-google-en-vault-y-crear-el-approle)
 7. [Configuración no sensible (`.env`)](#7-configuración-no-sensible-env)
 8. [Arranque: probar y liberar](#8-arranque-probar-y-liberar)
-9. [Operación diaria](#9-operación-diaria)
+9. [Operación diaria](#9-operación-diaria) · [9.12 Reportes PDF](#912-reportes-pdf-programados-del-dashboard)
 10. [Solución de problemas](#10-solución-de-problemas)
 
 ---
@@ -31,6 +31,7 @@ equivalente con `docker`.
 |-----------|------------------|
 | Docker Engine y Docker Compose v2 | `docker compose version` |
 | `mcp-server-wazuh` arriba en el puerto 8080 | `docker ps --filter name=mcp-server-wazuh` debe mostrar `0.0.0.0:8080->8080/tcp` |
+| Para los PDFs: `mcp-server-wazuh` **0.5.0 o superior** con `WAZUH_DASHBOARD_URL` en su `.env` | `bash scripts/desplegar.sh pdf-dry-run` (9.12); actualización del MCP en [DESPLIEGUE.md, E](DESPLIEGUE.md#e-actualizar-el-mcp-mcp-server-wazuh) |
 | Acceso a Docker Hardened Images | `docker login dhi.io` |
 | Salida a Internet hacia `smtp.gmail.com:587` | `nc -vz smtp.gmail.com 587` |
 | Memoria de Vault protegida contra swap | Ver 1.1. `bash scripts/desplegar.sh verificar` lo comprueba |
@@ -287,6 +288,10 @@ Valores a revisar:
 | `DISCONNECTED_DAYS_THRESHOLD` | `5` | Días mínimos sin keepalive para reportar |
 | `MCP_URL` | `http://host.docker.internal:8080/mcp` | El MCP que ya corre en el servidor. **No uses `127.0.0.1`**: dentro del contenedor es el propio contenedor |
 | `RUN_ON_STARTUP` | `false` | Usa `--run-once` en lugar de esto para pruebas |
+| `PDF_REPORTS_ENABLED` | `true` | `false` desactiva el envío de PDFs |
+| `PDF_REPORTS_SCHEDULE` | `0 20 8 * * *` | Hora del envío de PDFs (zona `CRON_TIMEZONE`). Debe ser **después** de que el scheduler del Dashboard genere los reportes |
+| `PDF_REPORTS_DASHBOARDS` | `3rw9JqIBtlu0AHLBZyop,TrwxJqIBtlu0AHLBByja,nrwyJqIBtlu0AHLBUig4` | IDs de los dashboards de origen. Vacío = todos los reportes programados |
+| `PDF_REPORTS_TIMEOUT_SECS` | `900` | Tiempo máximo para listar y generar todos los PDFs (cada dashboard tarda ~20-40 s) |
 
 Las variables booleanas (`*_VERIFY_TLS`, `RUN_ON_STARTUP`) solo aceptan `true` o `false`; cualquier otro valor detiene el arranque con un error.
 
@@ -312,11 +317,15 @@ Los tres modos se ejecutan **una sola vez y terminan**, sin activar el cron:
 | 1 | `--dry-run` | Conexión al MCP, formato de la respuesta, filtro de días | No | No | Sí |
 | 2 | `--test-email` | Vault (AppRole), Google SMTP, formato del correo | Sí, `[PRUEBA]` a `SMTP_TEST_TO` | Sí | No (datos ficticios) |
 | 3 | `--run-once` | Ciclo real completo | Sí, a `SMTP_TO` | Sí | Sí |
+| 4 | `--pdf-dry-run` | MCP 0.5.0, sesión en el Dashboard, reportes de hoy y generación de PDFs | No | No | Sí |
+| 5 | `--pdf-run-once` | Envío real de los PDFs de hoy | Sí, a `SMTP_TO` | Sí | Sí |
 
 ```bash
 bash scripts/desplegar.sh dry-run        # 1) consulta real al MCP; imprime el reporte, no envía nada
 bash scripts/desplegar.sh test-email     # 2) correo [PRUEBA] con datos ficticios
 bash scripts/desplegar.sh run-once       # 3) opcional: reporte real a los destinatarios definitivos
+bash scripts/desplegar.sh pdf-dry-run    # 4) busca y genera los PDFs de hoy; no envía nada
+bash scripts/desplegar.sh pdf-run-once   # 5) opcional: envía los PDFs de hoy a los destinatarios definitivos
 ```
 
 Antes de liberar, `test-email` y `run-once` usan un contenedor temporal
@@ -363,6 +372,10 @@ Mensajes clave en el log:
 | `Scheduler activo` | El servicio arrancó y espera el horario |
 | `Evaluación de agentes completada agentes_recibidos=R total_match=N` | El MCP devolvió R agentes desconectados; N cumplen el umbral |
 | `Reporte SMTP enviado correctamente` | El correo salió por Google |
+| `Reportes programados del día encontrados=N` | El MCP encontró N reportes PDF de hoy para los dashboards configurados |
+| `PDF descargado reporte=… bytes=…` / `No se pudo descargar el PDF reporte=…` | Resultado por cada PDF |
+| `Reportes PDF enviados correctamente pdfs=N fallidos=M correos=K` | Salió el correo (o correos) de PDFs |
+| `No se encontraron reportes PDF programados generados hoy` (advertencia) | Se envió el correo "no se generaron reportes hoy" (9.12) |
 | `El MCP devolvió el máximo de agentes; el reporte puede estar incompleto` | Llegaron 500 agentes desconectados (el máximo). El correo lleva un aviso rojo |
 | `Aviso de reporte fallido enviado` | Falló la consulta al MCP; se avisó por correo a `SMTP_TO` |
 | `Error en el ciclo programado del reporte` | Falló el ciclo de ese día; el detalle viene en la misma línea. Ver sección 10 |
@@ -375,6 +388,8 @@ Qué pasa cuando un ciclo falla (no hay reintento automático):
 | MCP / Wazuh (caído, sin respuesta, formato desconocido) | **Sí:** "Reporte diario (fecha): FALLÓ…" a `SMTP_TO`, con la causa | Correo y log |
 | Vault (sellado, AppRole inválido) | No: sin Vault no hay credenciales de Google | Solo el log. **No llega ningún correo ese día** |
 | Google SMTP (contraseña revocada, límite) | No | Solo el log. **No llega ningún correo ese día** |
+| PDFs: MCP o Dashboard (caído, sesión rechazada, MCP sin las herramientas) | **Sí:** "Reportes PDF programados (fecha): FALLÓ…" con la causa | Correo y log |
+| PDFs: uno o más PDFs no se pudieron descargar | **Sí:** el correo de PDFs los lista en "No se pudieron descargar" | Correo y log (el ciclo termina con error) |
 
 Por eso, **si un día no llega ningún correo** (ni reporte ni aviso de fallo), revisa el log y el estado de Vault (9.7).
 Corrige la causa y genera el reporte con `--run-once` (9.2).
@@ -387,6 +402,7 @@ tiene sus credenciales de Vault.
 ```bash
 bash scripts/desplegar.sh run-once       # reporte REAL a SMTP_TO
 bash scripts/desplegar.sh test-email     # correo [PRUEBA] con datos ficticios a SMTP_TEST_TO
+bash scripts/desplegar.sh pdf-run-once   # PDFs programados de hoy a SMTP_TO
 ```
 
 Equivale a `docker exec wazuh-disconnected-reporter wazuh-disconnected-reporter --run-once`. Prueba la versión que
@@ -410,7 +426,7 @@ docker compose stop wazuh-reporter      # pausa los reportes
 docker compose start wazuh-reporter     # reanuda (conserva la configuración y las variables de Vault)
 ```
 
-`docker compose stop` espera a que termine el ciclo en curso (hasta 2 minutos, `stop_grace_period`) antes de
+`docker compose stop` espera a que termine el ciclo en curso (hasta 16 minutos, `stop_grace_period`) antes de
 detenerlo, así que no corta un correo a medio enviar.
 
 ### 9.5 Rotar la contraseña de aplicación de Google
@@ -527,6 +543,63 @@ docker compose down -v         # además BORRA los datos de Vault (irreversible)
 
 Revoca también la contraseña de aplicación en Google.
 
+
+### 9.12 Reportes PDF programados del Dashboard
+
+Todos los días a `PDF_REPORTS_SCHEDULE` (08:20 por defecto) el reporteador pide al MCP:
+
+1. `get_wazuh_scheduled_reports`: las instancias del plugin **Reporting** creadas **hoy** (zona `CRON_TIMEZONE`) por
+   definiciones **programadas** (`Schedule`) en formato **PDF**, de los dashboards de `PDF_REPORTS_DASHBOARDS`. Si una
+   definición generó varias instancias hoy, se toma la más reciente. Las ejecuciones bajo demanda no se incluyen.
+2. `get_wazuh_report_pdf` por cada una. El Dashboard **no guarda** los PDF de dashboards (los dibuja el navegador al
+   pulsar "Download"), así que el MCP los genera: abre el dashboard con el rango de tiempo de la instancia en
+   Chromium sin pantalla, con la sesión del Dashboard, espera a que se dibujen todos los paneles y lo imprime a PDF
+   (una página, con el nombre del reporte y el rango en el encabezado). Tarda ~20-40 s por reporte. El reporteador
+   valida el resultado (`%PDF`).
+
+Luego envía **un correo** a `SMTP_TO` con todos los PDFs adjuntos y una tabla (reporte, dashboard, hora, archivo,
+tamaño, SHA-256). Si los adjuntos superan ~17 MB, se reparten en varios correos ("parte 1 de N"), porque Gmail
+limita cada mensaje a 25 MB.
+
+Comprobar sin enviar (no requiere `VAULT_*`):
+
+```bash
+bash scripts/desplegar.sh pdf-dry-run
+```
+
+Muestra `Reportes programados del día encontrados=N`, una línea por PDF (archivo, tamaño, SHA-256) y los que fallaron.
+
+Antes de la hora del scheduler del Dashboard todavía no hay reportes de hoy (`encontrados=0` es normal). Para probar
+con los de otro día, pasa la fecha:
+
+```bash
+docker compose run --rm wazuh-reporter --pdf-dry-run 2026-11-29
+# o bien: bash scripts/desplegar.sh pdf-dry-run 2026-11-29
+```
+
+Para probar todos los reportes sin importar `PDF_REPORTS_DASHBOARDS`, agrega `-e PDF_REPORTS_DASHBOARDS=` después de
+`run --rm`.
+
+Ajustes:
+
+- **Cambiar los dashboards o la hora:** edita `PDF_REPORTS_DASHBOARDS` o `PDF_REPORTS_SCHEDULE` en `.env` y aplica
+  con `bash scripts/desplegar.sh liberar` (9.3). El ID de un dashboard es la parte de su URL después de `/view/`
+  (normalmente un UUID, por ejemplo `80d759ef-7ca7-5fef-89cc-610612929b41`). Para ver el de cada definición: Reporting
+  → Report definitions → la definición → "Report source".
+- **La hora debe ser posterior** a la del scheduler de las definiciones en el Dashboard (Reporting → Report
+  definitions). Si un reporte se genera a las 08:15, el envío de las 08:20 lo incluye; si se genera después, no.
+  Una definición nueva solo cuenta desde su primera ejecución programada. En producción (2026-11-30) las definiciones
+  "Vexi TMV1 diario" corren a las 08:00 y las "Daily…" a las 08:30, por eso el envío está a las 08:40
+  (`PDF_REPORTS_SCHEDULE=0 40 8 * * *`) con `PDF_REPORTS_DASHBOARDS` vacío.
+- **Desactivar:** `PDF_REPORTS_ENABLED=false` y `liberar`.
+
+Por qué funciona así: [ADR-001](decisions/ADR-001-acceso-a-wazuh-solo-via-mcp.md) (Wazuh solo vía MCP) y
+[ADR-002](decisions/ADR-002-envio-diario-de-pdfs-programados.md) (qué PDFs se envían y cuándo).
+
+Si llega "no se generaron reportes hoy": revisa en Wazuh Dashboard → Reporting que las definiciones programadas estén
+activas y que hoy aparezcan sus reportes, y que sus dashboards de origen estén en `PDF_REPORTS_DASHBOARDS`. Después
+envía con `bash scripts/desplegar.sh pdf-run-once`.
+
 ---
 
 ## 10. Solución de problemas
@@ -556,4 +629,12 @@ Revoca también la contraseña de aplicación en Google.
 | `Formato de 'Last Keep Alive' no reconocido; se omite del reporte` (advertencia) | La fecha llega en un formato que el agente no interpreta | Reporta el caso con el `valor` que muestra el log; ese equipo no aparece en el correo |
 | `MCP_VERIFY_TLS debe ser 'true' o 'false'` (o `VAULT_VERIFY_TLS`, `RUN_ON_STARTUP`) | Valor no válido en `.env` (p. ej. `1` o `yes`) | Usa exactamente `true` o `false` |
 | `Tiempo de espera agotado (60s)` | El MCP o Wazuh tardan demasiado | Sube `MCP_TIMEOUT_SECS` en `.env` (9.3) |
+| `El servidor MCP no expone la herramienta get_wazuh_scheduled_reports` | El MCP es anterior a 0.5.0 | Actualiza el MCP ([DESPLIEGUE.md, E](DESPLIEGUE.md#e-actualizar-el-mcp-mcp-server-wazuh)) |
+| `... Wazuh Dashboard is not configured: set WAZUH_DASHBOARD_URL ...` | Falta `WAZUH_DASHBOARD_URL` en el `.env` del MCP | Agrégala y reinicia el MCP (DESPLIEGUE.md, E) |
+| `Error logging in from Wazuh Dashboard: login failed (HTTP 401)` | Usuario o contraseña del Dashboard incorrectos en el `.env` del MCP | Corrige `WAZUH_DASHBOARD_USERNAME`/`WAZUH_DASHBOARD_PASSWORD` y reinicia el MCP |
+| `... generateReport returned HTTP 500` o `the report is not a PDF` | El Dashboard no pudo generar ese PDF, o la definición no es de formato PDF | Revisa esa definición en Wazuh Dashboard → Reporting |
+| Llega "no se generaron reportes hoy" | El scheduler del Dashboard no generó reportes antes de `PDF_REPORTS_SCHEDULE`, o los IDs de `PDF_REPORTS_DASHBOARDS` no coinciden | 9.12 |
+| `Tiempo de espera agotado (900s)` en PDFs | Muchos PDFs o Dashboard lento | Sube `PDF_REPORTS_TIMEOUT_SECS` (y, si pasa de 900, `stop_grace_period` en `docker-compose.yml`) |
+| `the Dashboard showed its login page` | El Dashboard no aceptó la sesión del MCP en el navegador | Revisa `WAZUH_DASHBOARD_URL` (la misma dirección para login y dashboards) y el usuario del MCP |
+| `no dashboard panels appeared` | El dashboard no existe, está en otro tenant o el usuario no puede verlo | Abre la URL del reporte con ese usuario en el Dashboard |
 | No llega el correo, pero el log dice `enviado correctamente` | Filtro de spam | Revisa spam y agrega el remitente a contactos o a una regla de "nunca enviar a spam" |

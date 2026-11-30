@@ -40,8 +40,9 @@ services:
     # Sin swap: la contraseña de Google solo vive en memoria durante cada ciclo (docs/OPERACION.md, 1.1)
     mem_limit: 256m
     memswap_limit: 256m
-    # docker stop envía SIGTERM y espera a que termine el ciclo en curso (MCP 60 s + SMTP) antes de forzar
-    stop_grace_period: 2m
+    # docker stop envía SIGTERM y espera a que termine el ciclo en curso antes de forzar
+    # (el envío de PDFs puede tardar hasta PDF_REPORTS_TIMEOUT_SECS = 900 s + SMTP)
+    stop_grace_period: 16m
     # Hardening NIST AC-6 / OWASP Docker Security (menor privilegio y sistema de archivos solo lectura)
     read_only: true
     tmpfs:
@@ -75,6 +76,11 @@ services:
       - SMTP_TO=${SMTP_TO}
       # Destinatarios del modo --test-email (si se omite, usa SMTP_TO)
       - SMTP_TEST_TO=${SMTP_TEST_TO:-}
+      # Reportes PDF programados del Wazuh Dashboard (los genera el MCP >= 0.5.0)
+      - PDF_REPORTS_ENABLED=${PDF_REPORTS_ENABLED:-true}
+      - PDF_REPORTS_SCHEDULE=${PDF_REPORTS_SCHEDULE:-0 20 8 * * *}
+      - PDF_REPORTS_DASHBOARDS=${PDF_REPORTS_DASHBOARDS:-}
+      - PDF_REPORTS_TIMEOUT_SECS=${PDF_REPORTS_TIMEOUT_SECS:-900}
     volumes:
       - ./vault-certs/ca.crt:/certs/vault-ca.crt:ro
     # Permite alcanzar el MCP que corre en el host (Linux requiere host-gateway explícito)

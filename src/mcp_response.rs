@@ -19,6 +19,9 @@
 
 use crate::filter::{AgentOs, WazuhAgent};
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use rmcp::model::{CallToolResult, ResourceContents};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Convierte los bloques de texto devueltos por la herramienta en agentes.
@@ -132,6 +135,96 @@ fn parse_json(text: &str) -> Result<Vec<WazuhAgent>> {
         .collect()
 }
 
+/// Reporte programado del Dashboard, tal como lo devuelve `get_wazuh_scheduled_reports`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ScheduledReport {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub dashboard_id: Option<String>,
+    /// RFC 3339 en la zona horaria pedida.
+    pub created_at: String,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// Interpreta la lista JSON de `get_wazuh_scheduled_reports`. Un formato distinto es un error.
+pub fn parse_scheduled_reports(texts: &[&str]) -> Result<Vec<ScheduledReport>> {
+    let joined = texts.concat();
+    let joined = joined.trim();
+    if joined.is_empty() {
+        bail!("El servidor MCP devolvió una respuesta vacía al listar reportes");
+    }
+    serde_json::from_str(joined)
+        .context("La lista de reportes del servidor MCP no tiene el formato esperado (JSON)")
+}
+
+/// Extrae el PDF (recurso binario base64) y su nombre de archivo de `get_wazuh_report_pdf`.
+pub fn parse_report_pdf(result: &CallToolResult, report_id: &str) -> Result<(String, Vec<u8>)> {
+    let blob = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_resource())
+        .find_map(|embedded| match &embedded.resource {
+            ResourceContents::BlobResourceContents {
+                blob, mime_type, ..
+            } if mime_type
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case("application/pdf")) =>
+            {
+                Some(blob.as_str())
+            }
+            _ => None,
+        })
+        .context("La respuesta del MCP no incluye el PDF")?;
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(blob.trim())
+        .context("El PDF del MCP no es base64 válido")?;
+    if !bytes.starts_with(b"%PDF") {
+        bail!("El archivo recibido del MCP no es un PDF");
+    }
+
+    let filename = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text())
+        .find_map(|text| {
+            serde_json::from_str::<Value>(&text.text)
+                .ok()?
+                .get("filename")?
+                .as_str()
+                .map(sanitize_filename)
+        })
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| format!("reporte_{}.pdf", sanitize_filename(report_id)));
+    let filename = if filename.to_ascii_lowercase().ends_with(".pdf") {
+        filename
+    } else {
+        format!("{filename}.pdf")
+    };
+    Ok((filename, bytes))
+}
+
+/// Nombre de archivo seguro para adjuntar (sin rutas ni caracteres especiales).
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned
+        .trim_matches(|c| c == '_' || c == '.')
+        .chars()
+        .take(150)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +295,57 @@ mod tests {
     #[test]
     fn json_with_malformed_agent_is_an_error() {
         assert!(parse_agents(&[r#"[{"id":"001"}]"#]).is_err());
+    }
+
+    fn pdf_result(meta: &str, blob: &str, mime: &str) -> CallToolResult {
+        use rmcp::model::Content;
+        CallToolResult::success(vec![
+            Content::text(meta),
+            Content::resource(ResourceContents::BlobResourceContents {
+                uri: "wazuh-report://x/y.pdf".to_string(),
+                mime_type: Some(mime.to_string()),
+                blob: blob.to_string(),
+                meta: None,
+            }),
+        ])
+    }
+
+    #[test]
+    fn parses_scheduled_reports_json() {
+        let json = r#"[{"id":"a1","name":"TMV1 Resumen diario P3","dashboard_id":"3rw9JqIBtlu0AHLBZyop","created_at":"2026-11-29T08:15:00-06:00","state":"Shared"}]"#;
+        let reports = parse_scheduled_reports(&[json]).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].dashboard_id.as_deref(),
+            Some("3rw9JqIBtlu0AHLBZyop")
+        );
+        assert!(parse_scheduled_reports(&["[]"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_report_list_is_an_error() {
+        assert!(parse_scheduled_reports(&[]).is_err());
+        assert!(parse_scheduled_reports(&["No reports"]).is_err());
+    }
+
+    #[test]
+    fn extracts_pdf_and_safe_filename() {
+        let blob = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7 demo");
+        let result = pdf_result(
+            r#"{"filename":"../TMV1 Resumen P3.pdf","size_bytes":13}"#,
+            &blob,
+            "application/pdf",
+        );
+        let (name, bytes) = parse_report_pdf(&result, "a1").unwrap();
+        assert_eq!(bytes, b"%PDF-1.7 demo");
+        assert_eq!(name, "TMV1_Resumen_P3.pdf");
+    }
+
+    #[test]
+    fn rejects_non_pdf_or_missing_blob() {
+        let not_pdf = base64::engine::general_purpose::STANDARD.encode(b"hola");
+        assert!(parse_report_pdf(&pdf_result("{}", &not_pdf, "application/pdf"), "a1").is_err());
+        let only_text = CallToolResult::success(vec![rmcp::model::Content::text("{}")]);
+        assert!(parse_report_pdf(&only_text, "a1").is_err());
     }
 }

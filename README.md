@@ -1,6 +1,13 @@
 # Wazuh Disconnected Reporter (Rust + MCP HTTP + HashiCorp Vault)
 
-Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (ASVS / Secrets Management)** que se conecta diariamente a las **8:00 AM** con un servidor [`mcp-server-wazuh`](https://github.com/gbrigandi/mcp-server-wazuh) **independiente que corre en el mismo servidor (puerto 8080)**, usando el SDK oficial de MCP (`rmcp`) por **HTTP (MCP Streamable HTTP)**. Obtiene las credenciales SMTP en memoria desde **HashiCorp Vault**, filtra los equipos con **>= 5 días desconectados** y envía el reporte por correo con **Google (Gmail / Google Workspace)** vía SMTP con STARTTLS.
+Hace dos envíos diarios por correo a `SMTP_TO`:
+
+| Hora (por defecto) | Envío | Origen |
+|--------------------|-------|--------|
+| **08:00** | Equipos con **>= 5 días desconectados** de Wazuh | Herramienta MCP `get_wazuh_agents` |
+| **08:20** | **PDFs de los reportes programados** del Wazuh Dashboard generados ese día, en un solo correo | Herramientas MCP `get_wazuh_scheduled_reports` y `get_wazuh_report_pdf` (MCP >= 0.5.0, genera el PDF con Chromium) |
+
+Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (ASVS / Secrets Management)** que se conecta diariamente a las **8:00 AM** con un servidor [`mcp-server-wazuh`](https://github.com/CTorresVX/mcp-server-wazuh) (fork propio, 0.5.0 o superior) **independiente que corre en el mismo servidor (puerto 8080)**, usando el SDK oficial de MCP (`rmcp`) por **HTTP (MCP Streamable HTTP)**. Obtiene las credenciales SMTP en memoria desde **HashiCorp Vault**, filtra los equipos con **>= 5 días desconectados** y envía el reporte por correo con **Google (Gmail / Google Workspace)** vía SMTP con STARTTLS.
 
 ## Controles de seguridad (NIST & OWASP)
 
@@ -17,7 +24,7 @@ Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (AS
 ```
                                 mismo servidor (Docker)
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│ wazuh-reporter ──HTTP host.docker.internal:8080/mcp──▶ mcp-server-wazuh:0.3.0     │──HTTPS──▶ Wazuh API / Indexer
+│ wazuh-reporter ──HTTP host.docker.internal:8080/mcp──▶ mcp-server-wazuh:0.5.0     │──HTTPS──▶ Wazuh API / Indexer / Dashboard
 │  (compose propio)                                       (compose propio, siempre   │
 │   └─ Vault: solo SMTP                                    arriba, .env con creds)   │
 └──────────────────────────────────────────────────────────────────────────────────┘
@@ -28,6 +35,10 @@ Agente en Rust alineado con **NIST (SP 800-53 / SSDF SP 800-218)** y **OWASP (AS
 - El reporteador no lanza, monta, configura ni declara dependencia (`depends_on`) del MCP. En cada ciclo le pide que
   ejecute `get_wazuh_agents` (`status=disconnected`) por MCP Streamable HTTP. Si el MCP no responde, ese ciclo
   falla, queda en el log y el siguiente vuelve a intentarlo.
+- Para los PDFs, el MCP inicia sesión en el Wazuh Dashboard, lista las instancias del plugin **Reporting** generadas
+  hoy por definiciones **programadas** de los dashboards de `PDF_REPORTS_DASHBOARDS` y entrega cada PDF. Las
+  credenciales del Dashboard viven en el `.env` del MCP (`WAZUH_DASHBOARD_URL`, `WAZUH_DASHBOARD_USERNAME`,
+  `WAZUH_DASHBOARD_PASSWORD`).
 
 ### Conectividad con el MCP (puerto 8080)
 
@@ -41,6 +52,9 @@ El contenedor del MCP publica `0.0.0.0:8080->8080/tcp`. El reporteador lo alcanz
 > (en ese caso, `MCP_URL=http://<servicio-mcp>:8080/mcp`).
 
 Si ejecutas el reporteador fuera de Docker, usa `MCP_URL=http://127.0.0.1:8080/mcp` (el valor por defecto del binario).
+
+Decisiones de diseño: [ADR-001, Wazuh solo vía MCP](docs/decisions/ADR-001-acceso-a-wazuh-solo-via-mcp.md) y
+[ADR-002, envío diario de PDFs](docs/decisions/ADR-002-envio-diario-de-pdfs-programados.md).
 
 ## Puesta en marcha
 
@@ -63,8 +77,11 @@ Vault, el arranque, las pruebas, la operación diaria y la solución de problema
 - **Si falla la consulta al MCP**, se envía a `SMTP_TO` un correo "FALLÓ" con la causa. Si fallan Vault o Google no
   hay forma de avisar por correo: solo queda en el log (ver [docs/OPERACION.md](docs/OPERACION.md), 9.1).
 - **Si llegan 500 agentes** (el máximo que se pide al MCP), el correo advierte que el reporte puede estar incompleto.
+- **Reportes PDF:** un solo correo con todos los PDFs del día, una tabla con dashboard, hora y **SHA-256** de cada
+  archivo y la lista de los que no se pudieron descargar. Si superan ~17 MB se envían en varias partes (límite de
+  Gmail). Si no hubo reportes ese día, igual llega un correo que lo indica.
 - Las fechas del correo se muestran en la zona horaria de `CRON_TIMEZONE`.
-- `docker stop` espera a que termine el ciclo en curso (`stop_grace_period: 2m`).
+- `docker stop` espera a que termine el ciclo en curso (`stop_grace_period: 16m`). Los dos trabajos nunca corren a la vez.
 - **CI (GitHub Actions):** en cada push se ejecutan `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` y
   `cargo audit`. `cargo audit` también corre cada lunes para detectar vulnerabilidades nuevas.
 
@@ -72,8 +89,10 @@ Vault, el arranque, las pruebas, la operación diaria y la solución de problema
 
 | Argumento | Qué hace |
 |-----------|----------|
-| *(ninguno)* | Servicio programado por cron (`CRON_SCHEDULE`, 8:00 AM por defecto) |
+| *(ninguno)* | Servicio programado: equipos desconectados (`CRON_SCHEDULE`, 8:00) y PDFs (`PDF_REPORTS_SCHEDULE`, 8:20) |
 | `--dry-run` | Consulta el MCP real e imprime el reporte; no envía correo ni usa Vault |
 | `--test-email` | Envía un correo `[PRUEBA]` con datos ficticios a `SMTP_TEST_TO` (o a `SMTP_TO` si está vacío); no consulta el MCP |
 | `--run-once` | Ejecuta una vez el reporte real (MCP + correo a `SMTP_TO`) y termina |
+| `--pdf-dry-run [AAAA-MM-DD]` | Busca y genera vía MCP los PDFs programados de hoy (o de esa fecha) e imprime el resumen; no envía correo ni usa Vault |
+| `--pdf-run-once` | Envía una vez los PDFs programados de hoy a `SMTP_TO` y termina |
 | `--help` | Muestra la ayuda |

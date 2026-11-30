@@ -12,6 +12,20 @@ pub struct Config {
     pub disconnected_days_threshold: i64,
     pub run_on_startup: bool,
     pub smtp: SmtpConfig,
+    pub pdf_reports: PdfReportsConfig,
+}
+
+/// Envío diario de los PDFs generados por los reportes programados del Wazuh Dashboard
+/// (los obtiene el MCP; el reporteador solo los pide y los envía por correo).
+#[derive(Debug, Clone)]
+pub struct PdfReportsConfig {
+    pub enabled: bool,
+    /// Cron con segundos (PDF_REPORTS_SCHEDULE), en la zona de CRON_TIMEZONE.
+    pub schedule: String,
+    /// IDs de dashboard de origen (PDF_REPORTS_DASHBOARDS); vacío = todos los reportes programados.
+    pub dashboards: Vec<String>,
+    /// Tiempo máximo para listar y generar todos los PDFs (PDF_REPORTS_TIMEOUT_SECS).
+    pub timeout_secs: u64,
 }
 
 /// Servidor MCP de Wazuh desplegado de forma independiente (Streamable HTTP).
@@ -74,7 +88,8 @@ fn parse_bool(name: &str, raw: Option<&str>, default: bool) -> Result<bool> {
     }
 }
 
-fn parse_recipients(raw: &str) -> Vec<String> {
+/// Lista separada por comas, sin espacios ni elementos vacíos.
+fn parse_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -153,13 +168,30 @@ impl Config {
                 .parse()
                 .context("SMTP_PORT inválido")?,
             from: env::var("SMTP_FROM").context("Falta SMTP_FROM")?,
-            to: parse_recipients(&env::var("SMTP_TO").context("Falta SMTP_TO")?),
-            test_to: parse_recipients(&env::var("SMTP_TEST_TO").unwrap_or_default()),
+            to: parse_list(&env::var("SMTP_TO").context("Falta SMTP_TO")?),
+            test_to: parse_list(&env::var("SMTP_TEST_TO").unwrap_or_default()),
         };
 
         anyhow::ensure!(
             !smtp.to.is_empty(),
             "SMTP_TO debe tener al menos un destinatario"
+        );
+
+        let pdf_reports = PdfReportsConfig {
+            enabled: env_bool("PDF_REPORTS_ENABLED", true)?,
+            schedule: env::var("PDF_REPORTS_SCHEDULE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "0 20 8 * * *".to_string()),
+            dashboards: parse_list(&env::var("PDF_REPORTS_DASHBOARDS").unwrap_or_default()),
+            timeout_secs: env::var("PDF_REPORTS_TIMEOUT_SECS")
+                .unwrap_or_else(|_| "900".to_string())
+                .parse()
+                .context("PDF_REPORTS_TIMEOUT_SECS debe ser un número entero")?,
+        };
+        anyhow::ensure!(
+            pdf_reports.timeout_secs > 0,
+            "PDF_REPORTS_TIMEOUT_SECS debe ser mayor a 0"
         );
 
         Ok(Self {
@@ -170,13 +202,23 @@ impl Config {
             disconnected_days_threshold,
             run_on_startup,
             smtp,
+            pdf_reports,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bool;
+    use super::{parse_bool, parse_list};
+
+    #[test]
+    fn list_splits_on_commas_and_drops_blanks() {
+        assert_eq!(
+            parse_list(" 3rw9JqIBtlu0AHLBZyop, TrwxJqIBtlu0AHLBByja ,,"),
+            vec!["3rw9JqIBtlu0AHLBZyop", "TrwxJqIBtlu0AHLBByja"]
+        );
+        assert!(parse_list("").is_empty());
+    }
 
     #[test]
     fn bool_accepts_only_true_or_false() {

@@ -103,6 +103,21 @@ cmd_verificar() {
     else
       ok "MCP_URL = ${mcp_url:-http://host.docker.internal:8080/mcp (valor por defecto)}"
     fi
+    if [[ "$(valor_env PDF_REPORTS_ENABLED)" != "false" ]]; then
+      dashboards="$(valor_env PDF_REPORTS_DASHBOARDS)"
+      if [[ -z "$dashboards" ]]; then
+        aviso "PDF_REPORTS_DASHBOARDS vacío: se enviarán TODOS los reportes programados del Dashboard"
+      elif [[ "$dashboards" == *id-dashboard-* ]]; then
+        falla "PDF_REPORTS_DASHBOARDS conserva el valor de ejemplo ($dashboards)"
+      else
+        ok "PDF_REPORTS_DASHBOARDS = $dashboards"
+        local id
+        for id in ${dashboards//,/ }; do
+          [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+            aviso "$id no parece un ID de dashboard (UUID tras /view/ en su URL): revísalo con pdf-dry-run"
+        done
+      fi
+    fi
     host="$(valor_env SMTP_HOST)"; host="${host:-smtp.gmail.com}"
     port="$(valor_env SMTP_PORT)"; port="${port:-587}"
   else
@@ -185,8 +200,10 @@ ejecucion_unica() {
   fi
 }
 
-cmd_test_email() { ejecucion_unica --test-email; }
-cmd_run_once()   { ejecucion_unica --run-once; }
+cmd_test_email()   { ejecucion_unica --test-email; }
+cmd_run_once()     { ejecucion_unica --run-once; }
+cmd_pdf_run_once() { ejecucion_unica --pdf-run-once; }
+cmd_pdf_dry_run()  { docker compose run --rm "$SERVICIO" --pdf-dry-run ${1:+"$1"}; }
 
 cmd_liberar() {
   requiere_vault_vars
@@ -212,7 +229,7 @@ cmd_estado() {
   titulo "Últimas 24 h del reporteador (mensajes clave)"
   local logs claves
   logs="$(docker logs --since 24h "$CONTENEDOR" 2>&1 || true)"
-  claves="$(grep -E "Scheduler activo|Evaluación de agentes|enviado correctamente|Aviso de reporte fallido|ERROR|WARN" <<<"$logs" || true)"
+  claves="$(grep -E "Scheduler activo|Evaluación de agentes|enviado correctamente|Reportes PDF enviados|Aviso de reporte fallido|ERROR|WARN" <<<"$logs" || true)"
   if [[ -n "$claves" ]]; then tail -n 20 <<<"$claves"; else aviso "sin mensajes clave en las últimas 24 h"; fi
 }
 
@@ -226,10 +243,13 @@ Uso: bash scripts/desplegar.sh <comando>
   dry-run       Consulta el MCP real e imprime el reporte (no envía correo, no usa Vault).
   test-email    Envía un correo [PRUEBA] con datos ficticios a SMTP_TEST_TO.     (VAULT_* o servicio en marcha)
   run-once      Envía ahora el reporte real a SMTP_TO.                             (VAULT_* o servicio en marcha)
+  pdf-dry-run [AAAA-MM-DD]
+                Busca y genera los PDFs programados de hoy (o de esa fecha) vía MCP (no envía correo, no usa Vault).
+  pdf-run-once  Envía ahora los PDFs programados de hoy a SMTP_TO.                (VAULT_* o servicio en marcha)
   liberar       Levanta o actualiza el servicio programado.                       (requiere VAULT_*)
   estado        Contenedores, estado de Vault y mensajes clave de las últimas 24 h.
 
-Orden recomendado: verificar → construir → dry-run → test-email → liberar
+Orden recomendado: verificar → construir → dry-run → pdf-dry-run → test-email → liberar
 Guía completa: docs/DESPLIEGUE.md
 EOF
 }
@@ -241,6 +261,8 @@ case "${1:-ayuda}" in
   dry-run)      cmd_dry_run ;;
   test-email)   cmd_test_email ;;
   run-once)     cmd_run_once ;;
+  pdf-dry-run)  cmd_pdf_dry_run "${2:-}" ;;
+  pdf-run-once) cmd_pdf_run_once ;;
   liberar)      cmd_liberar ;;
   estado)       cmd_estado ;;
   ayuda|-h|--help) cmd_ayuda ;;
