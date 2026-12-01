@@ -2,8 +2,8 @@
 # Despliegue manual del reporteador en el servidor (Debian + Docker).
 # Uso: bash scripts/desplegar.sh <comando>     (ver "ayuda" al final o docs/DESPLIEGUE.md)
 #
-# No muestra ni guarda secretos. Los comandos que usan Vault solo comprueban que VAULT_ROLE_ID y
-# VAULT_SECRET_ID estén exportados en la sesión.
+# No muestra ni guarda secretos. Los comandos que usan Vault comprueban que VAULT_ROLE_ID y VAULT_SECRET_ID
+# estén exportados y que Vault los acepte (login AppRole de prueba; el secret_id va por stdin).
 
 set -euo pipefail
 
@@ -12,6 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 readonly SERVICIO="wazuh-reporter"
 readonly CONTENEDOR="wazuh-disconnected-reporter"
 readonly VAULT="wazuh-vault"
+readonly ROL_APPROLE="wazuh-reporter"
 
 if [[ -t 1 ]]; then
   VERDE=$'\e[32m'; ROJO=$'\e[31m'; AMARILLO=$'\e[33m'; NEGRITA=$'\e[1m'; NORMAL=$'\e[0m'
@@ -33,9 +34,35 @@ valor_env() {
 
 puerto_abierto() { timeout 5 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
 
+readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+# Comprueba VAULT_ROLE_ID / VAULT_SECRET_ID con un login AppRole real (dentro del contenedor de Vault).
+# El secret_id viaja por stdin, nunca como argumento; el token obtenido no se muestra y caduca solo (token_ttl).
+# Devuelve 0 si Vault los acepta; si no, deja el motivo en $motivo_approle.
+motivo_approle=""
+approle_valido() {
+  motivo_approle=""
+  if [[ ! "$VAULT_ROLE_ID" =~ $UUID_RE || ! "$VAULT_SECRET_ID" =~ $UUID_RE ]]; then
+    motivo_approle="VAULT_ROLE_ID o VAULT_SECRET_ID no tiene forma de UUID (¿se pegaron varias líneas a la vez en read?)"
+    return 1
+  fi
+  if [[ -z "$(docker ps --quiet --filter "name=^${VAULT}$" 2>/dev/null)" ]]; then
+    motivo_approle="Vault no está corriendo"
+    return 1
+  fi
+  if ! printf '%s' "$VAULT_SECRET_ID" |
+    docker exec -i "$VAULT" vault write -field=token_accessor auth/approle/login \
+      role_id="$VAULT_ROLE_ID" secret_id=- >/dev/null 2>&1; then
+    motivo_approle="Vault rechazó el login AppRole: role_id o secret_id incorrectos, o Vault sellado (docs/OPERACION.md, 6.3)"
+    return 1
+  fi
+}
+
 requiere_vault_vars() {
   [[ -n "${VAULT_ROLE_ID:-}" && -n "${VAULT_SECRET_ID:-}" ]] ||
     detener "exporta VAULT_ROLE_ID y VAULT_SECRET_ID en esta sesión (docs/OPERACION.md, 6.3)."
+  approle_valido || detener "$motivo_approle. No se libera: el servicio fallaría en cada ciclo."
+  ok "Vault acepta VAULT_ROLE_ID y VAULT_SECRET_ID"
 }
 
 # Vault corre con disable_mlock=true: sus llaves y secretos en memoria no deben llegar a la swap.
@@ -113,7 +140,7 @@ cmd_verificar() {
         ok "PDF_REPORTS_DASHBOARDS = $dashboards"
         local id
         for id in ${dashboards//,/ }; do
-          [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+          [[ "$id" =~ $UUID_RE ]] ||
             aviso "$id no parece un ID de dashboard (UUID tras /view/ en su URL): revísalo con pdf-dry-run"
         done
       fi
@@ -152,8 +179,10 @@ cmd_verificar() {
   fi
 
   titulo "Sesión"
-  if [[ -n "${VAULT_ROLE_ID:-}" && -n "${VAULT_SECRET_ID:-}" ]]; then ok "VAULT_ROLE_ID y VAULT_SECRET_ID exportados"
-  else aviso "VAULT_ROLE_ID / VAULT_SECRET_ID no exportados: necesarios para test-email, run-once y liberar"; fi
+  if [[ -n "${VAULT_ROLE_ID:-}" && -n "${VAULT_SECRET_ID:-}" ]]; then
+    if approle_valido; then ok "VAULT_ROLE_ID y VAULT_SECRET_ID exportados y aceptados por Vault"
+    else falla "$motivo_approle"; fi
+  else aviso "VAULT_ROLE_ID / VAULT_SECRET_ID no exportados: necesarios para liberar (y para test-email/run-once/pdf-run-once antes de liberar)"; fi
 
   echo
   if (( errores > 0 )); then
@@ -191,6 +220,7 @@ cmd_dry_run()    { docker compose run --rm "$SERVICIO" --dry-run; }
 # sus credenciales de Vault (prueba la versión que está corriendo, no la recién construida).
 ejecucion_unica() {
   if [[ -n "${VAULT_ROLE_ID:-}" && -n "${VAULT_SECRET_ID:-}" ]]; then
+    requiere_vault_vars
     docker compose run --rm "$SERVICIO" "$1"
   elif [[ -n "$(docker ps --quiet --filter "name=^${CONTENEDOR}$" 2>/dev/null)" ]]; then
     aviso "Sin VAULT_ROLE_ID/VAULT_SECRET_ID en la sesión: se ejecuta dentro del servicio en marcha ($CONTENEDOR)."
@@ -215,11 +245,76 @@ cmd_liberar() {
   local logs
   logs="$(docker logs "$CONTENEDOR" 2>&1)"
   if grep -q "Scheduler activo" <<<"$logs"; then
-    echo; echo "${VERDE}Servicio liberado: el reporte se enviará en el próximo horario de CRON_SCHEDULE.${NORMAL}"
+    echo; echo "${VERDE}Servicio liberado: equipos desconectados en CRON_SCHEDULE y PDFs en PDF_REPORTS_SCHEDULE.${NORMAL}"
   else
     echo; echo "${ROJO}No aparece 'Scheduler activo' en el log; revisa los mensajes anteriores.${NORMAL}"
     return 1
   fi
+}
+
+# Genera un secret_id nuevo del AppRole con el root token de Vault, libera el servicio con él y, si
+# lo confirmas, revoca los anteriores. Sirve cuando no tienes VAULT_ROLE_ID / VAULT_SECRET_ID o
+# Vault los rechaza (HTTP 400). El root token se pide sin eco y viaja por el entorno de docker exec,
+# nunca como argumento; los valores nuevos solo se muestran si lo pides, para guardarlos en tu gestor.
+cmd_renovar_credenciales() {
+  [[ -n "$(docker ps --quiet --filter "name=^${VAULT}$" 2>/dev/null)" ]] ||
+    detener "Vault no está corriendo (docker compose up -d vault)."
+  docker exec "$VAULT" vault status >/dev/null 2>&1 ||
+    detener "Vault está sellado: desbloquéalo primero (docs/OPERACION.md, 9.7)."
+
+  # Descarta lo que se haya pegado de más en la terminal: si no, read tomaría esa línea como token.
+  while read -r -t 0 </dev/tty 2>/dev/null; do read -r _ </dev/tty || break; done
+
+  local token=""
+  read -r -s -p 'Root token de Vault (no se muestra): ' token </dev/tty || true; echo
+  [[ -n "$token" ]] || detener "no se capturó el root token."
+
+  vault_admin() { VAULT_TOKEN="$token" docker exec -e VAULT_TOKEN "$VAULT" vault "$@" </dev/null; }
+
+  vault_admin token lookup >/dev/null 2>&1 ||
+    detener "Vault rechazó el root token (si lo perdiste: docs/OPERACION.md, 6.4)."
+
+  local ruta="auth/approle/role/${ROL_APPROLE}"
+  local role_id respuesta secret_id accessor
+  role_id="$(vault_admin read -field=role_id "$ruta/role-id" 2>/dev/null)" ||
+    detener "no existe el AppRole ${ROL_APPROLE} (créalo con docs/OPERACION.md, 6.2)."
+  respuesta="$(vault_admin write -f -format=json "$ruta/secret-id" 2>/dev/null)" ||
+    detener "Vault no generó el secret_id."
+  secret_id="$(sed -n 's/.*"secret_id": *"\([^"]*\)".*/\1/p' <<<"$respuesta")"
+  accessor="$(sed -n 's/.*"secret_id_accessor": *"\([^"]*\)".*/\1/p' <<<"$respuesta")"
+  [[ -n "$secret_id" && -n "$accessor" ]] || detener "respuesta inesperada de Vault al generar el secret_id."
+  ok "secret_id nuevo generado para ${ROL_APPROLE}"
+
+  export VAULT_ROLE_ID="$role_id" VAULT_SECRET_ID="$secret_id"
+  cmd_liberar || detener "el servicio no arrancó con las credenciales nuevas; los secret_id anteriores siguen vigentes."
+
+  # Los secret_id anteriores (incluido el que tengas guardado) dejan de servir si se revocan.
+  local anteriores=() a
+  while IFS= read -r a; do
+    [[ -n "$a" && "$a" != "$accessor" ]] && anteriores+=("$a")
+  done < <(vault_admin list -format=json "$ruta/secret-id" 2>/dev/null | grep -o '"[^"]*"' | tr -d '"')
+  if (( ${#anteriores[@]} > 0 )); then
+    local respuesta_usuario=""
+    read -r -p "¿Revocar los ${#anteriores[@]} secret_id anteriores? Dejarán de funcionar [s/N]: " respuesta_usuario </dev/tty || true
+    if [[ "$respuesta_usuario" =~ ^[sS]$ ]]; then
+      for a in "${anteriores[@]}"; do
+        vault_admin write "$ruta/secret-id-accessor/destroy" secret_id_accessor="$a" >/dev/null 2>&1 ||
+          aviso "no se pudo revocar el accessor $a"
+      done
+      ok "secret_id anteriores revocados"
+    else
+      aviso "los secret_id anteriores siguen vigentes (revócalos después: docs/OPERACION.md, 9.6)"
+    fi
+  fi
+
+  local mostrar=""
+  read -r -p "¿Mostrar VAULT_ROLE_ID y VAULT_SECRET_ID para guardarlos en tu gestor de contraseñas? [s/N]: " mostrar </dev/tty || true
+  if [[ "$mostrar" =~ ^[sS]$ ]]; then
+    echo "  VAULT_ROLE_ID=$VAULT_ROLE_ID"
+    echo "  VAULT_SECRET_ID=$VAULT_SECRET_ID"
+    aviso "guárdalos y limpia la pantalla con: clear"
+  fi
+  unset token
 }
 
 cmd_estado() {
@@ -229,7 +324,7 @@ cmd_estado() {
   titulo "Últimas 24 h del reporteador (mensajes clave)"
   local logs claves
   logs="$(docker logs --since 24h "$CONTENEDOR" 2>&1 || true)"
-  claves="$(grep -E "Scheduler activo|Evaluación de agentes|enviado correctamente|Reportes PDF enviados|Aviso de reporte fallido|ERROR|WARN" <<<"$logs" || true)"
+  claves="$(grep -E "Scheduler activo|Evaluación de agentes|Reportes programados del día|enviado correctamente|Reportes PDF enviados|Aviso de reporte fallido|ERROR|WARN" <<<"$logs" || true)"
   if [[ -n "$claves" ]]; then tail -n 20 <<<"$claves"; else aviso "sin mensajes clave en las últimas 24 h"; fi
 }
 
@@ -247,6 +342,9 @@ Uso: bash scripts/desplegar.sh <comando>
                 Busca y genera los PDFs programados de hoy (o de esa fecha) vía MCP (no envía correo, no usa Vault).
   pdf-run-once  Envía ahora los PDFs programados de hoy a SMTP_TO.                (VAULT_* o servicio en marcha)
   liberar       Levanta o actualiza el servicio programado.                       (requiere VAULT_*)
+  renovar-credenciales
+                Con el root token de Vault: genera un secret_id nuevo, libera el servicio con él y
+                (si confirmas) revoca los anteriores. Para cuando no tienes VAULT_* o Vault los rechaza.
   estado        Contenedores, estado de Vault y mensajes clave de las últimas 24 h.
 
 Orden recomendado: verificar → construir → dry-run → pdf-dry-run → test-email → liberar
@@ -264,6 +362,7 @@ case "${1:-ayuda}" in
   pdf-dry-run)  cmd_pdf_dry_run "${2:-}" ;;
   pdf-run-once) cmd_pdf_run_once ;;
   liberar)      cmd_liberar ;;
+  renovar-credenciales) cmd_renovar_credenciales ;;
   estado)       cmd_estado ;;
   ayuda|-h|--help) cmd_ayuda ;;
   *) cmd_ayuda; exit 1 ;;

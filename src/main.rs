@@ -1,5 +1,6 @@
 mod config;
 mod filter;
+mod log_time;
 mod mailer;
 mod mcp_client;
 mod mcp_response;
@@ -72,7 +73,8 @@ const USAGE: &str =
   --pdf-dry-run [AAAA-MM-DD]
                     Busca y genera vía MCP los PDFs programados de hoy (o de la fecha
                     indicada) y muestra el resumen, sin enviar correo ni consultar Vault.
-  --pdf-run-once    Envía una vez los PDFs programados de hoy a SMTP_TO y termina.";
+  --pdf-run-once    Envía una vez los PDFs programados de hoy a SMTP_TO y termina.
+  --help, -h        Muestra esta ayuda.";
 
 fn parse_mode() -> Result<Option<Mode>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -105,10 +107,12 @@ async fn main() -> Result<()> {
 
     // Solo carga configuración no sensible si existe un archivo de entorno local
     dotenvy::dotenv().ok();
+    // Hora local (CRON_TIMEZONE) en los logs, no UTC.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_timer(log_time::LocalTimer(log_time::log_timezone()))
         .init();
 
     let config = Config::from_env()?;

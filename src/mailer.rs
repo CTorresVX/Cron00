@@ -306,7 +306,7 @@ pub fn build_pdf_plain_body(
         ));
     }
     if !batch.failed.is_empty() {
-        out.push_str("\nNo se pudieron descargar:\n");
+        out.push_str("\nNo se pudieron generar:\n");
         for (report, cause) in &batch.failed {
             out.push_str(&format!("- {}: {}\n", report.name, cause));
         }
@@ -359,7 +359,7 @@ fn build_pdf_html_body(
             })
             .collect();
         format!(
-            "<div style=\"background:#f8d7da;border:1px solid #dc3545;padding:8px;font-family:sans-serif;\"><strong>No se pudieron descargar:</strong><ul>{items}</ul></div>"
+            "<div style=\"background:#f8d7da;border:1px solid #dc3545;padding:8px;font-family:sans-serif;\"><strong>No se pudieron generar:</strong><ul>{items}</ul></div>"
         )
     };
 

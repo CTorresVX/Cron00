@@ -7,7 +7,7 @@ Todos los comandos se ejecutan en el servidor, dentro de la carpeta de instalaci
 `/opt/cron00`), salvo que se indique otra cosa. Cómo llevar el código al servidor está en [DESPLIEGUE.md](DESPLIEGUE.md).
 
 Las tareas habituales se hacen con `bash scripts/desplegar.sh <comando>` (`verificar`, `certificados`, `construir`,
-`dry-run`, `pdf-dry-run`, `test-email`, `run-once`, `pdf-run-once`, `liberar`, `estado`). Esta guía muestra ese comando y, cuando ayuda, su
+`dry-run`, `pdf-dry-run`, `test-email`, `run-once`, `pdf-run-once`, `liberar`, `renovar-credenciales`, `estado`). Esta guía muestra ese comando y, cuando ayuda, su
 equivalente con `docker`.
 
 **Contenido**
@@ -17,7 +17,7 @@ equivalente con `docker`.
 3. [Obtener el proyecto](#3-obtener-el-proyecto)
 4. [Certificados TLS de Vault](#4-certificados-tls-de-vault)
 5. [Levantar e inicializar Vault](#5-levantar-e-inicializar-vault)
-6. [Guardar la contraseña de Google en Vault y crear el AppRole](#6-guardar-la-contraseña-de-google-en-vault-y-crear-el-approle)
+6. [Guardar la contraseña de Google en Vault y crear el AppRole](#6-guardar-la-contraseña-de-google-en-vault-y-crear-el-approle) · [6.4 Credenciales perdidas o rechazadas](#64-si-no-tienes-role_id--secret_id-o-vault-los-rechaza)
 7. [Configuración no sensible (`.env`)](#7-configuración-no-sensible-env)
 8. [Arranque: probar y liberar](#8-arranque-probar-y-liberar)
 9. [Operación diaria](#9-operación-diaria) · [9.12 Reportes PDF](#912-reportes-pdf-programados-del-dashboard)
@@ -240,6 +240,16 @@ vault write auth/approle/role/wazuh-reporter \
 
 ### 6.3 Obtener role_id y secret_id y cerrar la sesión de administrador
 
+**Qué son.** Son las credenciales con las que el reporteador inicia sesión en Vault (AppRole) para leer la
+contraseña de Google:
+
+| Variable | Qué es | Forma |
+|----------|--------|-------|
+| `VAULT_ROLE_ID` | Identifica el rol `wazuh-reporter`. No cambia | UUID, por ejemplo `a94bcde6-8572-…` |
+| `VAULT_SECRET_ID` | La "contraseña" del rol. Cada vez que se genera uno es distinto; se puede revocar | UUID |
+
+Juntos solo permiten **leer** `secret/wazuh-reporter` (política de 6.2). No van en `.env` ni en el repositorio.
+
 ```bash
 export VAULT_ROLE_ID=$(vault read -field=role_id auth/approle/role/wazuh-reporter/role-id)
 export VAULT_SECRET_ID=$(vault write -f -field=secret_id auth/approle/role/wazuh-reporter/secret-id)
@@ -248,7 +258,22 @@ unset VAULT_TOKEN; unset -f vault
 ```
 
 `VAULT_ROLE_ID` y `VAULT_SECRET_ID` quedan **solo en la sesión de la terminal**. Guárdalos en tu gestor de
-contraseñas. Si los pierdes, genera unos nuevos (9.6).
+contraseñas. Si los pierdes o Vault los rechaza, genera unos nuevos (6.4).
+
+En sesiones posteriores, cárgalos desde tu gestor. Ejecuta cada línea **por separado** y pega el valor cuando lo
+pida: si las pegas junto con otras líneas, `read` toma la línea siguiente como valor y Vault rechaza el login
+(`HTTP 400`).
+
+```bash
+read -s -p 'VAULT_ROLE_ID: ' VAULT_ROLE_ID; echo; export VAULT_ROLE_ID
+```
+
+```bash
+read -s -p 'VAULT_SECRET_ID: ' VAULT_SECRET_ID; echo; export VAULT_SECRET_ID
+```
+
+`verificar`, `liberar`, `test-email` y `run-once` prueban un login AppRole antes de continuar: si los valores no
+sirven, lo dicen y no liberan nada.
 
 Cuándo se necesitan:
 
@@ -263,6 +288,42 @@ Cuándo se necesitan:
 > configuración, visible con `docker inspect` para `root` y el grupo `docker`. Ese acceso solo permite **leer** la
 > contraseña de Google (la política es de solo lectura sobre una ruta). Mitigación: limita quién tiene acceso a
 > `root`/`docker` y rota el `secret_id` cada 90 días (9.6).
+
+### 6.4 Si no tienes role_id / secret_id o Vault los rechaza
+
+Con el **root token** de Vault, un solo comando genera un `secret_id` nuevo, libera el servicio con él y, si lo
+confirmas, revoca los anteriores:
+
+```bash
+bash scripts/desplegar.sh renovar-credenciales
+```
+
+1. Pide el root token sin mostrarlo (no lo pegues junto con otras líneas).
+2. Lee el `role_id`, genera el `secret_id` y ejecuta `liberar`, que prueba el login antes de recrear el servicio.
+   Si algo falla, no revoca nada.
+3. Pregunta si revoca los `secret_id` anteriores. Responde `s` si los anteriores se perdieron o pudieron quedar
+   expuestos; el que tengas guardado dejará de funcionar.
+4. Pregunta si muestra `VAULT_ROLE_ID` y `VAULT_SECRET_ID`: responde `s`, guárdalos en tu gestor de contraseñas y
+   limpia la pantalla con `clear`.
+
+Si también perdiste el **root token**, genera uno nuevo con 3 de las llaves de unseal y revócalo al terminar:
+
+```bash
+docker exec -it wazuh-vault vault operator generate-root -init     # anota el OTP que muestra
+docker exec -it wazuh-vault vault operator generate-root           # repite con 3 llaves distintas
+# La última vez muestra "Encoded Token":
+docker exec -it wazuh-vault vault operator generate-root -decode='<encoded-token>' -otp='<otp>'
+```
+
+El último comando muestra el root token nuevo. Úsalo con `renovar-credenciales` y después revócalo:
+
+```bash
+read -s -p 'Root token nuevo: ' VAULT_TOKEN; echo; export VAULT_TOKEN
+docker exec -e VAULT_TOKEN wazuh-vault vault token revoke -self
+unset VAULT_TOKEN
+```
+
+Para cancelar un `generate-root` a medias: `docker exec -it wazuh-vault vault operator generate-root -cancel`.
 
 ---
 
@@ -284,14 +345,14 @@ Valores a revisar:
 | `SMTP_TO` | `soc@tu-dominio.com,infra@tu-dominio.com` | Destinatarios del reporte diario, separados por coma |
 | `SMTP_TEST_TO` | `tu-correo@tu-dominio.com` | Solo para `--test-email`. Vacío = usa `SMTP_TO` |
 | `CRON_SCHEDULE` | `0 0 8 * * *` | Formato `seg min hora día mes día_semana` |
-| `CRON_TIMEZONE` | `America/Mexico_City` | También es la zona horaria de las fechas del correo |
+| `CRON_TIMEZONE` | `America/Mexico_City` | También es la zona horaria de las fechas del correo y de la hora de los logs (por ejemplo `2026-12-01T08:00:00.000000-06:00`) |
 | `DISCONNECTED_DAYS_THRESHOLD` | `5` | Días mínimos sin keepalive para reportar |
 | `MCP_URL` | `http://host.docker.internal:8080/mcp` | El MCP que ya corre en el servidor. **No uses `127.0.0.1`**: dentro del contenedor es el propio contenedor |
 | `RUN_ON_STARTUP` | `false` | Usa `--run-once` en lugar de esto para pruebas |
 | `PDF_REPORTS_ENABLED` | `true` | `false` desactiva el envío de PDFs |
 | `PDF_REPORTS_SCHEDULE` | `0 20 8 * * *` | Hora del envío de PDFs (zona `CRON_TIMEZONE`). Debe ser **después** de que el scheduler del Dashboard genere los reportes |
-| `PDF_REPORTS_DASHBOARDS` | `3rw9JqIBtlu0AHLBZyop,TrwxJqIBtlu0AHLBByja,nrwyJqIBtlu0AHLBUig4` | IDs de los dashboards de origen. Vacío = todos los reportes programados |
-| `PDF_REPORTS_TIMEOUT_SECS` | `900` | Tiempo máximo para listar y generar todos los PDFs (cada dashboard tarda ~20-40 s) |
+| `PDF_REPORTS_DASHBOARDS` | *(vacío)* | Vacío = todos los reportes programados (producción). Para filtrar: UUIDs de dashboard separados por comas (9.12) |
+| `PDF_REPORTS_TIMEOUT_SECS` | `900` | Tiempo máximo para listar y generar todos los PDFs (cada dashboard tarda ~15 s en producción) |
 
 Las variables booleanas (`*_VERIFY_TLS`, `RUN_ON_STARTUP`) solo aceptan `true` o `false`; cualquier otro valor detiene el arranque con un error.
 
@@ -310,7 +371,7 @@ bash scripts/desplegar.sh construir      # = docker compose build wazuh-reporter
 
 ### 8.2 Pruebas antes de liberar
 
-Los tres modos se ejecutan **una sola vez y terminan**, sin activar el cron:
+Los cinco modos se ejecutan **una sola vez y terminan**, sin activar el cron:
 
 | Paso | Comando | Qué valida | Envía correo | Usa Vault | Usa MCP |
 |------|---------|------------|:---:|:---:|:---:|
@@ -373,7 +434,7 @@ Mensajes clave en el log:
 | `Evaluación de agentes completada agentes_recibidos=R total_match=N` | El MCP devolvió R agentes desconectados; N cumplen el umbral |
 | `Reporte SMTP enviado correctamente` | El correo salió por Google |
 | `Reportes programados del día encontrados=N` | El MCP encontró N reportes PDF de hoy para los dashboards configurados |
-| `PDF descargado reporte=… bytes=…` / `No se pudo descargar el PDF reporte=…` | Resultado por cada PDF |
+| `PDF generado reporte=… bytes=…` / `No se pudo generar el PDF reporte=…` | Resultado por cada PDF |
 | `Reportes PDF enviados correctamente pdfs=N fallidos=M correos=K` | Salió el correo (o correos) de PDFs |
 | `No se encontraron reportes PDF programados generados hoy` (advertencia) | Se envió el correo "no se generaron reportes hoy" (9.12) |
 | `El MCP devolvió el máximo de agentes; el reporte puede estar incompleto` | Llegaron 500 agentes desconectados (el máximo). El correo lleva un aviso rojo |
@@ -389,7 +450,7 @@ Qué pasa cuando un ciclo falla (no hay reintento automático):
 | Vault (sellado, AppRole inválido) | No: sin Vault no hay credenciales de Google | Solo el log. **No llega ningún correo ese día** |
 | Google SMTP (contraseña revocada, límite) | No | Solo el log. **No llega ningún correo ese día** |
 | PDFs: MCP o Dashboard (caído, sesión rechazada, MCP sin las herramientas) | **Sí:** "Reportes PDF programados (fecha): FALLÓ…" con la causa | Correo y log |
-| PDFs: uno o más PDFs no se pudieron descargar | **Sí:** el correo de PDFs los lista en "No se pudieron descargar" | Correo y log (el ciclo termina con error) |
+| PDFs: uno o más PDFs no se pudieron generar | **Sí:** el correo de PDFs los lista en "No se pudieron generar" | Correo y log (el ciclo termina con error) |
 
 Por eso, **si un día no llega ningún correo** (ni reporte ni aviso de fallo), revisa el log y el estado de Vault (9.7).
 Corrige la causa y genera el reporte con `--run-once` (9.2).
@@ -452,20 +513,11 @@ Para cambiar la **cuenta** de envío, usa el mismo `kv patch` con `smtp_username
 ### 9.6 Rotar el secret_id de Vault (recomendado cada 90 días)
 
 ```bash
-read -s -p 'Root token de Vault: ' VAULT_TOKEN; echo; export VAULT_TOKEN
-vault() { docker exec -i -e VAULT_TOKEN wazuh-vault vault "$@"; }
-
-export VAULT_ROLE_ID=$(vault read -field=role_id auth/approle/role/wazuh-reporter/role-id)
-export VAULT_SECRET_ID=$(vault write -f -field=secret_id auth/approle/role/wazuh-reporter/secret-id)
-docker compose up -d --force-recreate wazuh-reporter
-# Guarda los nuevos VAULT_ROLE_ID / VAULT_SECRET_ID en tu gestor de contraseñas
-
-# Revoca los secret_id anteriores: lista los accessors y destruye los que no sean el nuevo
-vault list auth/approle/role/wazuh-reporter/secret-id
-vault write auth/approle/role/wazuh-reporter/secret-id-accessor/destroy secret_id_accessor="<accessor-anterior>"
-
-unset VAULT_TOKEN; unset -f vault
+bash scripts/desplegar.sh renovar-credenciales
 ```
+
+Genera un `secret_id` nuevo, libera el servicio con él y, al confirmar con `s`, revoca los anteriores. Guarda los
+valores nuevos en tu gestor de contraseñas (el comando los muestra solo si se lo pides). Detalle en 6.4.
 
 ### 9.7 Después de reiniciar el servidor o Vault
 
@@ -478,7 +530,8 @@ bash scripts/desplegar.sh estado                    # Sealed: false y servicio a
 ```
 
 Si el reinicio fue antes de las 8:00 y desbloqueas a tiempo, no se pierde el reporte. Si fue después, envíalo con
-`bash scripts/desplegar.sh run-once` (no requiere `VAULT_*`).
+`bash scripts/desplegar.sh run-once` (no requiere `VAULT_*`). Si se perdió el envío de PDFs, envíalo el mismo día
+con `bash scripts/desplegar.sh pdf-run-once` (solo envía los reportes de hoy).
 
 ### 9.8 Actualizar a una nueva versión
 
@@ -554,7 +607,7 @@ Todos los días a `PDF_REPORTS_SCHEDULE` (08:20 por defecto) el reporteador pide
 2. `get_wazuh_report_pdf` por cada una. El Dashboard **no guarda** los PDF de dashboards (los dibuja el navegador al
    pulsar "Download"), así que el MCP los genera: abre el dashboard con el rango de tiempo de la instancia en
    Chromium sin pantalla, con la sesión del Dashboard, espera a que se dibujen todos los paneles y lo imprime a PDF
-   (una página, con el nombre del reporte y el rango en el encabezado). Tarda ~20-40 s por reporte. El reporteador
+   (una página, con el nombre del reporte y el rango en el encabezado). Tarda ~15 s por reporte en producción. El reporteador
    valida el resultado (`%PDF`).
 
 Luego envía **un correo** a `SMTP_TO` con todos los PDFs adjuntos y una tabla (reporte, dashboard, hora, archivo,
@@ -617,7 +670,7 @@ envía con `bash scripts/desplegar.sh pdf-run-once`.
 | `verificar`: `hay swap y el kernel no permite bloquearla por contenedor` | El kernel no admite limitar swap por contenedor (`docker info` muestra `No swap limit support`) | Desactiva la swap del servidor (1.1) |
 | `verificar`: `<contenedor> se creó sin bloqueo de swap` | El contenedor se creó antes de agregar `memswap_limit` | Recréalo (1.1) |
 | Un contenedor se reinicia y `docker inspect -f '{{.State.OOMKilled}}'` da `true` | Se quedó sin memoria con el límite de `docker-compose.yml` | Sube `mem_limit` y `memswap_limit` con el mismo valor y recréalo (1.1) |
-| `Falló autenticación AppRole en Vault (HTTP 400)` | `secret_id` inválido, revocado o faltante | Genera uno nuevo y recrea el contenedor (9.6) |
+| `Falló autenticación AppRole en Vault (HTTP 400)` | `role_id`/`secret_id` mal capturados (por ejemplo, `read` pegado junto con otras líneas), revocados o faltantes | Vuelve a exportarlos **una línea a la vez** (6.3) y ejecuta `liberar`. Si no los tienes o Vault los sigue rechazando: `renovar-credenciales` (6.4) |
 | `Vault respondió con error HTTP 403` | La política no permite leer la ruta | Revisa la política `wazuh-reporter` (6.2) y `VAULT_SECRET_PATH` |
 | `Configura VAULT_ROLE_ID + VAULT_SECRET_ID ...` | Se ejecutó `docker compose run`/`up` sin exportar las variables | Expórtalas (6.3) y repite. Con el servicio liberado usa `bash scripts/desplegar.sh test-email`/`run-once`, que no las necesita |
 | `No se pudo leer VAULT_CACERT` | Falta `vault-certs/ca.crt` o no es legible | Revisa el paso 4 (permisos `644`) |
@@ -632,7 +685,8 @@ envía con `bash scripts/desplegar.sh pdf-run-once`.
 | `El servidor MCP no expone la herramienta get_wazuh_scheduled_reports` | El MCP es anterior a 0.5.0 | Actualiza el MCP ([DESPLIEGUE.md, E](DESPLIEGUE.md#e-actualizar-el-mcp-mcp-server-wazuh)) |
 | `... Wazuh Dashboard is not configured: set WAZUH_DASHBOARD_URL ...` | Falta `WAZUH_DASHBOARD_URL` en el `.env` del MCP | Agrégala y reinicia el MCP (DESPLIEGUE.md, E) |
 | `Error logging in from Wazuh Dashboard: login failed (HTTP 401)` | Usuario o contraseña del Dashboard incorrectos en el `.env` del MCP | Corrige `WAZUH_DASHBOARD_USERNAME`/`WAZUH_DASHBOARD_PASSWORD` y reinicia el MCP |
-| `... generateReport returned HTTP 500` o `the report is not a PDF` | El Dashboard no pudo generar ese PDF, o la definición no es de formato PDF | Revisa esa definición en Wazuh Dashboard → Reporting |
+| `Chromium did not produce a PDF`, `PDF too large` o `rendering took longer than …` | Chromium no pudo imprimir ese dashboard (demasiado grande o lento) | Ábrelo en el Dashboard con el rango del reporte; reduce paneles o el rango de la definición |
+| `cannot start Chromium` | Imagen del MCP incompleta | Vuelve a cargar la imagen 0.5.0 del MCP (DESPLIEGUE.md, E) |
 | Llega "no se generaron reportes hoy" | El scheduler del Dashboard no generó reportes antes de `PDF_REPORTS_SCHEDULE`, o los IDs de `PDF_REPORTS_DASHBOARDS` no coinciden | 9.12 |
 | `Tiempo de espera agotado (900s)` en PDFs | Muchos PDFs o Dashboard lento | Sube `PDF_REPORTS_TIMEOUT_SECS` (y, si pasa de 900, `stop_grace_period` en `docker-compose.yml`) |
 | `the Dashboard showed its login page` | El Dashboard no aceptó la sesión del MCP en el navegador | Revisa `WAZUH_DASHBOARD_URL` (la misma dirección para login y dashboards) y el usuario del MCP |

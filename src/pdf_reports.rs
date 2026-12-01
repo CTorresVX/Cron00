@@ -21,7 +21,7 @@ fn todays_query(config: &Config) -> PdfQuery {
 }
 
 /// Ciclo programado: Vault → MCP (lista + PDFs) → correo a SMTP_TO.
-/// Si el MCP falla se envía un aviso de fallo. Si algún PDF no se pudo descargar, el correo lo
+/// Si el MCP falla se envía un aviso de fallo. Si algún PDF no se pudo generar, el correo lo
 /// indica y el ciclo termina con error para que quede en el log.
 pub async fn run_pdf_cycle(config: &Config) -> Result<()> {
     // Sin las credenciales SMTP de Vault no es posible avisar por correo: ese fallo solo queda en el log.
@@ -68,7 +68,7 @@ pub async fn run_pdf_cycle(config: &Config) -> Result<()> {
 
     anyhow::ensure!(
         batch.failed.is_empty(),
-        "{} de {} PDFs no se pudieron descargar (se informó en el correo)",
+        "{} de {} PDFs no se pudieron generar (se informó en el correo)",
         batch.failed.len(),
         batch.found.len()
     );
@@ -99,7 +99,7 @@ pub async fn run_pdf_dry_run(config: &Config, date: Option<NaiveDate>) -> Result
     );
     info!(
         encontrados = batch.found.len(),
-        descargados = batch.pdfs.len(),
+        generados = batch.pdfs.len(),
         fallidos = batch.failed.len(),
         "PDF dry-run completado"
     );

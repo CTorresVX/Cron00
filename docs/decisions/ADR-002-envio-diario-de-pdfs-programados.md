@@ -52,4 +52,6 @@ Lo que se comprobó en el Dashboard de producción:
   una hora posterior, hay que mover el envío.
 - Una definición nueva solo aparece desde su primera ejecución programada.
 - Con 12 reportes a ~15 s, el lote tarda ~3 minutos; el límite de 900 s deja margen para un Dashboard lento.
-- Pendiente de comprobar en el primer envío real (2026-11-30 08:40): el aspecto de los PDF en el correo.
+- El primer envío programado (2026-11-30) no salió: Vault rechazó las credenciales AppRole con que se liberó el
+  servicio. Desde entonces `liberar` prueba el login antes de arrancar. Falta revisar el aspecto de los PDF en el
+  primer correo real.

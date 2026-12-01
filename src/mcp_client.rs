@@ -58,7 +58,7 @@ pub struct PdfQuery {
     pub dashboards: Vec<String>,
 }
 
-/// PDF descargado de un reporte programado.
+/// PDF de un reporte programado, generado por el MCP.
 #[derive(Debug, Clone)]
 pub struct ReportPdf {
     pub report: ScheduledReport,
@@ -66,19 +66,19 @@ pub struct ReportPdf {
     pub bytes: Vec<u8>,
 }
 
-/// Resultado de la búsqueda y descarga de los PDFs del día.
+/// Resultado de la búsqueda y generación de los PDFs del día.
 #[derive(Debug, Default)]
 pub struct PdfBatch {
     /// Reportes programados encontrados para el día.
     pub found: Vec<ScheduledReport>,
-    /// PDFs descargados correctamente.
+    /// PDFs generados correctamente.
     pub pdfs: Vec<ReportPdf>,
-    /// Reportes encontrados cuyo PDF no se pudo descargar, con la causa.
+    /// Reportes encontrados cuyo PDF no se pudo generar, con la causa.
     pub failed: Vec<(ScheduledReport, String)>,
 }
 
-/// Lista los reportes programados del día y descarga sus PDFs a través del MCP.
-/// Un error al listar es un error del lote; un error al descargar un PDF solo marca ese reporte.
+/// Lista los reportes programados del día y pide al MCP que genere sus PDFs.
+/// Un error al listar es un error del lote; un error al generar un PDF solo marca ese reporte.
 pub async fn fetch_scheduled_pdfs(
     mcp: &McpConfig,
     query: &PdfQuery,
@@ -125,7 +125,7 @@ async fn pdfs_via(session: &McpSession, query: &PdfQuery) -> Result<PdfBatch> {
             .and_then(|result| mcp_response::parse_report_pdf(&result, &report.id));
         match downloaded {
             Ok((filename, bytes)) => {
-                info!(reporte = %report.name, archivo = %filename, bytes = bytes.len(), "PDF descargado");
+                info!(reporte = %report.name, archivo = %filename, bytes = bytes.len(), "PDF generado");
                 batch.pdfs.push(ReportPdf {
                     report,
                     filename,
@@ -133,7 +133,7 @@ async fn pdfs_via(session: &McpSession, query: &PdfQuery) -> Result<PdfBatch> {
                 });
             }
             Err(err) => {
-                warn!(reporte = %report.name, error = %format!("{err:#}"), "No se pudo descargar el PDF");
+                warn!(reporte = %report.name, error = %format!("{err:#}"), "No se pudo generar el PDF");
                 batch.failed.push((report, format!("{err:#}")));
             }
         }

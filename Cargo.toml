@@ -3,7 +3,7 @@ name = "wazuh-disconnected-reporter"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Agente en Rust que consulta diariamente a las 8:00 AM un servidor MCP de Wazuh independiente vía HTTP (Streamable HTTP), obtiene las credenciales SMTP desde HashiCorp Vault y envía por Google (SMTP) los equipos con >= 5 días desconectados."
+description = "Agente en Rust que, vía un servidor MCP de Wazuh (Streamable HTTP), envía por correo los equipos con >= 5 días desconectados y los PDF de los reportes programados del Wazuh Dashboard; credenciales SMTP en HashiCorp Vault."
 
 [dependencies]
 anyhow = "1.0"

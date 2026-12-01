@@ -88,7 +88,7 @@ Antes de pasar al siguiente comando, revisa:
 | `verificar` | `Todo listo.` | Corrige cada `✖`; el mensaje dice qué hacer |
 | `construir` | Termina sin errores | Revisa la sesión en `dhi.io` y la salida a Internet |
 | `dry-run` | `Evaluación de agentes completada agentes_recibidos=N …`, la lista de equipos y `Dry-run completado` | **No liberes.** Ver [OPERACION.md, 8.2](OPERACION.md#82-pruebas-antes-de-liberar) y la sección 10 |
-| `pdf-dry-run` | `Reportes programados del día encontrados=N`, una línea por PDF con SHA-256 y `PDF dry-run completado` | Ver [OPERACION.md, 9.12](OPERACION.md#912-reportes-pdf-programados-del-dashboard). Requiere el MCP 0.5.0 (sección E) |
+| `pdf-dry-run` | `Reportes programados del día encontrados=N`, una línea por PDF con SHA-256 y `PDF dry-run completado` | Ver [OPERACION.md, 9.12](OPERACION.md#912-reportes-pdf-programados-del-dashboard). Requiere el MCP >= 0.5.0 (sección E) |
 | `test-email` | Llega a `SMTP_TEST_TO` el correo `[PRUEBA]` con 4 equipos (901, 902, 907, 903) | Ver errores de Google en [OPERACION.md, sección 10](OPERACION.md#10-solución-de-problemas) |
 | `liberar` | `Servicio liberado` y `Scheduler activo` en el log | Revisa el log que muestra el comando |
 
@@ -112,12 +112,16 @@ cd "$DESTINO"
 rm -rf src scripts docs                                                      # se reemplazan completos
 tar xzf /tmp/cron00-AAAAMMDD-HHMM.tar.gz --strip-components=1 -C "$DESTINO"  # conserva .env y vault-certs/
 
+# Ejecuta estas dos líneas UNA POR UNA y escribe o pega el valor cuando lo pida. Si las pegas junto con
+# otras líneas, `read` toma la línea siguiente como valor y Vault rechaza el login (HTTP 400).
 read -s -p 'VAULT_ROLE_ID: ' VAULT_ROLE_ID; echo; export VAULT_ROLE_ID       # desde tu gestor de contraseñas
 read -s -p 'VAULT_SECRET_ID: ' VAULT_SECRET_ID; echo; export VAULT_SECRET_ID
+# ¿No los tienes o Vault los rechaza? bash scripts/desplegar.sh renovar-credenciales (OPERACION.md, 6.4)
 
 bash scripts/desplegar.sh verificar
 bash scripts/desplegar.sh construir
 bash scripts/desplegar.sh dry-run
+bash scripts/desplegar.sh pdf-dry-run     # antes de que corra el Dashboard hoy: pdf-dry-run AAAA-MM-DD (otro día)
 bash scripts/desplegar.sh test-email      # prueba la imagen NUEVA (por eso requiere VAULT_*)
 bash scripts/desplegar.sh liberar
 ```
@@ -157,7 +161,7 @@ El MCP es un servicio separado (`D:\Proyectos\mcp-server-wazuh`, con su propio c
 | 0.5.0 | **Genera los PDF con Chromium sin pantalla** (el Dashboard no los guarda). Imagen de ~1 GB |
 
 En tu equipo, cada paquete está en `D:\Proyectos\mcp-server-wazuh\dist\mcp-server-wazuh-vX.Y.Z-deploy\` (imagen
-`.tar`, `docker-compose.yml`, `.env.example`, `README-DEPLOY.md`, `SHA256SUMS`). Cópialo al servidor:
+`.tar.gz`, `docker-compose.yml`, `.env.example`, `README-DEPLOY.md`, `SHA256SUMS`). Cópialo al servidor:
 
 ```powershell
 scp -r D:\Proyectos\mcp-server-wazuh\dist\mcp-server-wazuh-v0.5.0-deploy usuario@servidor:/tmp/
@@ -167,7 +171,7 @@ En el servidor (revisa antes el espacio libre: `df -h /var/lib/docker`; la 0.5.0
 
 ```bash
 cd /tmp/mcp-server-wazuh-v0.5.0-deploy && sha256sum -c SHA256SUMS
-docker load -i mcp-server-wazuh-0.5.0-image.tar && rm -f mcp-server-wazuh-0.5.0-image.tar
+docker load -i mcp-server-wazuh-0.5.0-image.tar.gz && rm -f mcp-server-wazuh-0.5.0-image.tar.gz
 
 cd <carpeta-del-mcp>     # la que tiene su docker-compose.yml y .env
 sed -i -E 's#mcp-server-wazuh:[0-9.]+#mcp-server-wazuh:0.5.0#' docker-compose.yml
@@ -180,5 +184,5 @@ docker compose logs --tail 20 mcp-server
   solo existe ahí no se resuelve. Lo mismo para `WAZUH_API_HOST` y `WAZUH_INDEXER_HOST`. Sin usuario propio se usan
   las credenciales del indexer; recomendado: un usuario del Dashboard de **solo lectura** que vea los reportes.
 - Comprueba desde la carpeta de Cron00: `bash scripts/desplegar.sh pdf-dry-run`.
-- Cuando funcione, borra las imágenes anteriores (`docker image rm mcp-server-wazuh:0.4.1`). Las **0.3.0** llevan
+- Cuando funcione, borra las imágenes anteriores (`docker images | grep mcp-server-wazuh` y `docker image rm` de todas menos la 0.5.0). Las **0.3.0** llevan
   dentro el `.env` con las credenciales de Wazuh: bórralas siempre, junto con su `.tar`.
